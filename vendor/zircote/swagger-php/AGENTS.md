@@ -29,10 +29,17 @@ Read the relevant page before working in that part of the tree:
 | [docs/dev/testing.md](docs/dev/testing.md) | data providers, the `tests/Concerns` helpers, how documentation is test-verified |
 | [docs/dev/docs-toolchain.md](docs/dev/docs-toolchain.md) | which documentation is generated, and the CLI's rough edges |
 | [docs/dev/writing-docs.md](docs/dev/writing-docs.md) | conventions for hand-written documentation, and a checklist for reviewing doc changes |
+| [docs/dev/messages.md](docs/dev/messages.md) | the form of spec pipeline messages, and which level each takes |
 
 ## Conventions
 
-- `protected` over `private` for methods and properties, so downstream can subclass
+- No `final` on classes or methods, value objects included, and `protected` over `private` for
+  methods and properties, so downstream can subclass
+- Protected members are not a frozen API: a protected method can change its signature without a
+  deprecation. What stays stable is the user-facing side: attributes, public methods, the
+  contracts users implement and the extension points the docs describe
+- Docblocks open with a one-sentence summary and an empty line, see
+  [docs/dev/writing-docs.md](docs/dev/writing-docs.md#docblocks)
 - British spelling in `src/`, US in `docs/` — follow whichever is local to the file
 - New pipeline work goes in `src/Spec/`, `src/Augmenter/`, `src/Compiler/`;
   `src/Annotations/` and `src/Attributes/` are classic and closed to new capabilities,

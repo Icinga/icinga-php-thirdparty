@@ -15,6 +15,33 @@ use OpenApi\Spec as OA;
  * bundles property and encoding together. The `MediaTypes` augmenter promotes the nested
  * encoding to the parent MediaType automatically.
  *
+ * Allows to shorten this:
+ *
+ * ```php
+ * new OA\MediaType\Json(
+ *     properties: [
+ *         new OA\Property(property: 'avatar', schema: new OA\Schema(type: 'object')),
+ *     ],
+ *     encoding: [
+ *         new OA\Encoding(encoding: 'avatar', contentType: 'image/png'),
+ *     ],
+ * )
+ * ```
+ *
+ * to this:
+ *
+ * ```php
+ * new OA\MediaType\Json(
+ *     properties: [
+ *         new OA\Property\Encoded(
+ *             property: 'avatar',
+ *             schema: new OA\Schema(type: 'object'),
+ *             encoding: new OA\Encoding(contentType: 'image/png'),
+ *         ),
+ *     ],
+ * )
+ * ```
+ *
  * @see [Encoding Object](https://spec.openapis.org/oas/v3.1.1.html#encoding-object)
  */
 #[\Attribute(\Attribute::TARGET_PROPERTY | \Attribute::TARGET_METHOD | \Attribute::TARGET_PARAMETER | \Attribute::TARGET_CLASS_CONSTANT | \Attribute::IS_REPEATABLE)]
@@ -28,6 +55,7 @@ class Encoded extends OA\Property
      * @param array<string,mixed>|null $x           Vendor extensions (x-* properties)
      * @param list<OA\Attachable>|null $attachables Reusable custom attachable attributes
      * @param OA\Fan|null              $fan         Where this attribute goes when more than one attribute could hold it
+     * @param bool|null                $required    Whether the parent schema lists this property as required; left out, the PHP declaration decides, and without one it is not
      */
     public function __construct(
         ?string $property = null,
@@ -36,10 +64,11 @@ class Encoded extends OA\Property
         ?array $x = null,
         ?array $attachables = null,
         ?OA\Fan $fan = null,
+        ?bool $required = null,
     ) {
-        parent::__construct(property: $property, schema: $schema, x: $x, attachables: $attachables, fan: $fan);
-
         $this->encoding = $encoding;
+
+        parent::__construct(property: $property, schema: $schema, x: $x, attachables: $attachables, fan: $fan, required: $required);
     }
 
     public function merge(): array

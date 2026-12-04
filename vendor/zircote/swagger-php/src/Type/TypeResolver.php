@@ -6,14 +6,10 @@
 
 namespace OpenApi\Type;
 
-use PHPStan\PhpDocParser\Ast\AbstractNodeVisitor;
-use PHPStan\PhpDocParser\Ast\Node;
-use PHPStan\PhpDocParser\Ast\NodeTraverser;
 use PHPStan\PhpDocParser\Ast\PhpDoc\ParamTagValueNode;
+use PHPStan\PhpDocParser\Ast\PhpDoc\PhpDocNode;
 use PHPStan\PhpDocParser\Ast\PhpDoc\ReturnTagValueNode;
 use PHPStan\PhpDocParser\Ast\PhpDoc\VarTagValueNode;
-use PHPStan\PhpDocParser\Ast\Type\IdentifierTypeNode;
-use PHPStan\PhpDocParser\Ast\Type\TypeNode;
 use PHPStan\PhpDocParser\Lexer\Lexer;
 use PHPStan\PhpDocParser\Parser\ConstExprParser;
 use PHPStan\PhpDocParser\Parser\PhpDocParser;
@@ -36,10 +32,11 @@ use Symfony\Component\TypeInfo\Type\IntersectionType;
 use Symfony\Component\TypeInfo\Type\NullableType;
 use Symfony\Component\TypeInfo\Type\ObjectType;
 use Symfony\Component\TypeInfo\Type\UnionType;
-use Symfony\Component\TypeInfo\TypeContext\TypeContext;
 use Symfony\Component\TypeInfo\TypeContext\TypeContextFactory;
 use Symfony\Component\TypeInfo\TypeIdentifier;
 use Symfony\Component\TypeInfo\TypeResolver\ReflectionTypeResolver;
+use Symfony\Component\TypeInfo\TypeResolver\StringTypeResolver as SymfonyStringTypeResolver;
+use Symfony\Component\TypeInfo\TypeResolver\TypeResolverInterface;
 
 /**
  * Resolves a PHP reflector to a SchemaType value object.
@@ -51,81 +48,59 @@ class TypeResolver implements LoggerAwareInterface
 {
     use LoggerAwareTrait;
 
-    /**
-     * Docblock keywords PHP reserves. No class can have one of these names, in any letter case.
-     */
-    protected const RESERVED_KEYWORDS = [
-        'array', 'bool', 'callable', 'false', 'float', 'int', 'iterable', 'mixed', 'never', 'null',
-        'object', 'parent', 'self', 'static', 'string', 'true', 'void',
-    ];
-
-    /**
-     * Docblock keywords that are also valid class names. Each is a keyword only where no class of that name exists.
-     */
-    protected const ALIAS_KEYWORDS = [
-        'boolean', 'double', 'integer', 'list', 'number', 'numeric', 'resource', 'scalar',
-    ];
-
     protected TypeMapper $typeMapper;
+
+    /** @var \WeakMap<\Reflector, array{?SchemaType}> what each reflector resolved to, so a docblock is read and reported once */
+    protected \WeakMap $resolved;
+
+    /** Reuses parsed use statements when supported by symfony/type-info. */
+    protected TypeContextFactory $docblockContexts;
+
+    /** The contexts of a member's declared PHP type. */
+    protected TypeContextFactory $declaredTypeContexts;
+
+    protected TypeResolverInterface $docblockResolver;
+
+    protected TypeResolverInterface $declaredTypeResolver;
+
+    protected Lexer $docblockLexer;
+
+    protected PhpDocParser $docblockParser;
 
     public function __construct()
     {
+        $config = new ParserConfig([]);
+        $constExprParser = new ConstExprParser($config);
+        $this->docblockLexer = new Lexer($config);
+        $this->docblockParser = new PhpDocParser($config, new TypeParser($config, $constExprParser), $constExprParser);
+
         $this->typeMapper = new TypeMapper();
+        $this->docblockResolver = new StringTypeResolver();
+        $this->declaredTypeResolver = new ReflectionTypeResolver();
+        $this->resolved = new \WeakMap();
+        $this->docblockContexts = new TypeContextFactory(new SymfonyStringTypeResolver());
+        $this->declaredTypeContexts = new TypeContextFactory();
     }
 
     /**
      * Resolve the PHP type of a reflector into a SchemaType.
      *
+     * A reflector is resolved once. Asking again gives a copy of the first answer, which the
+     * caller can change freely.
+     *
      * @param \ReflectionProperty|\ReflectionParameter|\ReflectionMethod|\ReflectionClassConstant $reflector
      */
     public function resolve(\Reflector $reflector): ?SchemaType
     {
-        $docblockType = $this->getDocblockType($reflector);
-        $reflectionType = $this->getReflectionType($reflector);
+        // wrapped, as the map reads a null value as missing
+        $this->resolved[$reflector] ??= [$this->doResolve($reflector)];
+        [$resolved] = $this->resolved[$reflector];
 
-        if (!$docblockType && !$reflectionType) {
-            return null;
-        }
-
-        $nullable = null;
-        if (($docblockType instanceof Type && $docblockType->isNullable()) || ($reflectionType instanceof Type && $reflectionType->isNullable())) {
-            $nullable = true;
-        }
-
-        $docblockType = $docblockType instanceof NullableType ? $docblockType->getWrappedType() : $docblockType;
-        $reflectionType = $reflectionType instanceof NullableType ? $reflectionType->getWrappedType() : $reflectionType;
-
-        $effectiveType = $docblockType ?? $reflectionType;
-        if (!$effectiveType instanceof Type) {
-            return $nullable !== null ? new SchemaType(nullable: $nullable) : null;
-        }
-
-        $result = $this->mapType($effectiveType);
-        $result->nullable = $nullable;
-
-        $this->applyNativeTypeMapping($result);
-
-        return $result;
+        return $resolved instanceof SchemaType ? clone $resolved : null;
     }
 
     public function getDocblockType(\Reflector $reflector): ?Type
     {
-        $docComment = match (true) {
-            $reflector instanceof \ReflectionProperty => $reflector->isPromoted()
-                && $reflector->getDeclaringClass() instanceof \ReflectionClass && $reflector->getDeclaringClass()->getConstructor() instanceof \ReflectionMethod
-                    ? $reflector->getDeclaringClass()->getConstructor()->getDocComment()
-                    : $reflector->getDocComment(),
-            $reflector instanceof \ReflectionParameter => $reflector->getDeclaringFunction()->getDocComment(),
-            $reflector instanceof \ReflectionFunctionAbstract => $reflector->getDocComment(),
-            default => null,
-        };
-
-        if (!$docComment) {
-            return null;
-        }
-
-        $typeContext = (new TypeContextFactory())->createFromReflection($reflector);
-
         $tagName = match (true) {
             $reflector instanceof \ReflectionProperty => $reflector->isPromoted()
                 ? '@param'
@@ -139,19 +114,22 @@ class TypeResolver implements LoggerAwareInterface
             return null;
         }
 
-        $lexer = new Lexer(new ParserConfig([]));
-        $config = new ParserConfig([]);
-        $constExprParser = new ConstExprParser($config);
-        $phpDocParser = new PhpDocParser(
-            $config,
-            new TypeParser($config, $constExprParser),
-            $constExprParser,
-        );
+        $docComment = match (true) {
+            $reflector instanceof \ReflectionProperty => $reflector->isPromoted()
+                && $reflector->getDeclaringClass()->getConstructor() instanceof \ReflectionMethod
+                    ? $reflector->getDeclaringClass()->getConstructor()->getDocComment()
+                    : $reflector->getDocComment(),
+            $reflector instanceof \ReflectionParameter => $reflector->getDeclaringFunction()->getDocComment(),
+            $reflector instanceof \ReflectionFunctionAbstract => $reflector->getDocComment(),
+            default => null,
+        };
 
-        $tokens = new TokenIterator($lexer->tokenize($docComment));
-        $docNode = $phpDocParser->parse($tokens);
+        if (!$docComment) {
+            return null;
+        }
 
-        foreach ($docNode->getTagsByName($tagName) as $tag) {
+        $typeContext = null;
+        foreach ($this->parseDocComment($docComment)->getTagsByName($tagName) as $tag) {
             $tagValue = $tag->value;
 
             if (
@@ -159,11 +137,12 @@ class TypeResolver implements LoggerAwareInterface
                 || ($tagValue instanceof ParamTagValueNode && '$' . $reflector->getName() === $tagValue->parameterName)
                 || $tagValue instanceof ReturnTagValueNode
             ) {
-                $this->lowercaseKeywords($tagValue->type, $typeContext);
+                $typeContext ??= $this->docblockContexts->createFromReflection($reflector);
 
                 try {
-                    return (new StringTypeResolver())->resolve((string) $tagValue, $typeContext);
-                } catch (UnsupportedException) {
+                    return $this->docblockResolver->resolve((string) $tagValue, $typeContext);
+                } catch (\Throwable) {
+                    // not only the exceptions the resolver declares: a docblock it fails on must not end the build
                     $this->logger?->warning(sprintf('Unsupported docblock type "%s" on %s', $tagValue->type, $this->describe($reflector)));
                 }
             }
@@ -186,36 +165,47 @@ class TypeResolver implements LoggerAwareInterface
         };
     }
 
-    /**
-     * PHPDoc does not enforce case on keywords, so `@var String` means `string`.
-     */
-    protected function lowercaseKeywords(TypeNode $type, TypeContext $typeContext): void
+    protected function parseDocComment(string $docComment): PhpDocNode
     {
-        $keyword = static function (string $name) use ($typeContext): ?string {
-            $lowercase = strtolower($name);
+        return $this->docblockParser->parse(new TokenIterator($this->docblockLexer->tokenize($docComment)));
+    }
 
-            return in_array($lowercase, self::RESERVED_KEYWORDS, true)
-                || (in_array($lowercase, self::ALIAS_KEYWORDS, true) && !class_exists($typeContext->normalize($name)))
-                ? $lowercase
-                : null;
-        };
+    /**
+     * @param \ReflectionProperty|\ReflectionParameter|\ReflectionMethod|\ReflectionClassConstant $reflector
+     */
+    protected function doResolve(\Reflector $reflector): ?SchemaType
+    {
+        return $this->toSchemaType($this->getDocblockType($reflector), $this->getReflectionType($reflector));
+    }
 
-        $visitor = new class ($keyword) extends AbstractNodeVisitor {
-            public function __construct(protected \Closure $keyword)
-            {
-            }
+    /**
+     * The schema type for a member's docblock type and its declared type.
+     *
+     * The docblock type is the one mapped where there is one, and the member is nullable where
+     * either type is.
+     */
+    protected function toSchemaType(?Type $docblockType, ?Type $declaredType): ?SchemaType
+    {
+        if (!$docblockType && !$declaredType) {
+            return null;
+        }
 
-            public function enterNode(Node $node): ?Node
-            {
-                if ($node instanceof IdentifierTypeNode) {
-                    $node->name = ($this->keyword)($node->name) ?? $node->name;
-                }
+        $nullable = ($docblockType?->isNullable() || $declaredType?->isNullable()) ? true : null;
 
-                return null;
-            }
-        };
+        $docblockType = $docblockType instanceof NullableType ? $docblockType->getWrappedType() : $docblockType;
+        $declaredType = $declaredType instanceof NullableType ? $declaredType->getWrappedType() : $declaredType;
 
-        (new NodeTraverser([$visitor]))->traverse([$type]);
+        $effectiveType = $docblockType ?? $declaredType;
+        if (!$effectiveType instanceof Type) {
+            return $nullable !== null ? new SchemaType(nullable: $nullable) : null;
+        }
+
+        $result = $this->mapType($effectiveType);
+        $result->nullable = $nullable;
+
+        $this->applyNativeTypeMapping($result);
+
+        return $result;
     }
 
     protected function mapType(Type $type): SchemaType
@@ -247,15 +237,16 @@ class TypeResolver implements LoggerAwareInterface
         }
 
         if ($type instanceof IntRangeType) {
+            // an open end comes as `PHP_INT_MIN`/`PHP_INT_MAX`, which is no bound of the API
             return new SchemaType(
                 type: $type->getTypeIdentifier()->value,
-                minimum: $type->getFrom(),
-                maximum: $type->getTo(),
+                minimum: \PHP_INT_MIN === $type->getFrom() ? null : $type->getFrom(),
+                maximum: \PHP_INT_MAX === $type->getTo() ? null : $type->getTo(),
             );
         }
 
         if ($type instanceof ExplicitType) {
-            return new SchemaType(type: $type->getTypeIdentifier()->value);
+            return $this->mapExplicitType($type);
         }
 
         if ($type instanceof ArrayShapeType && [] !== $type->getShape()) {
@@ -263,6 +254,18 @@ class TypeResolver implements LoggerAwareInterface
         }
 
         if ($type instanceof CollectionType) {
+            // a class that is a collection, such as one implementing `ArrayAccess`, with no type
+            // parameters: the class where it is a component, a collection of anything otherwise
+            $wrapped = $type->getWrappedType();
+            if ($wrapped instanceof ObjectType) {
+                $schemaType = $this->mapType($wrapped);
+                if ($schemaType->isRef()) {
+                    $schemaType->unmatched = $this->mapCollectionType($type);
+
+                    return $schemaType;
+                }
+            }
+
             return $this->mapCollectionType($type);
         }
 
@@ -277,46 +280,70 @@ class TypeResolver implements LoggerAwareInterface
     }
 
     /**
+     * A string pseudo-type that rules out the empty string gets `minLength: 1`.
+     *
+     * The others, such as `numeric-string` or `lowercase-string`, map to their builtin type.
+     *
+     * @param ExplicitType<TypeIdentifier> $type
+     */
+    protected function mapExplicitType(ExplicitType $type): SchemaType
+    {
+        $schemaType = new SchemaType(type: $type->getTypeIdentifier()->value);
+
+        $name = $type->getExplicitType();
+        if ($type->isIdentifiedBy(TypeIdentifier::STRING) && (str_starts_with($name, 'non-empty-') || in_array($name, ['non-falsy-string', 'truthy-string'], true))) {
+            $schemaType->minLength = 1;
+        }
+
+        return $schemaType;
+    }
+
+    /**
      * @param CompositeTypeInterface<Type> $type
      */
     protected function mapCompositeType(CompositeTypeInterface $type): SchemaType
     {
         $types = $type->getTypes();
 
-        $isNonZeroInt = 2 === count($types) && $types[0] instanceof IntRangeType && $types[1] instanceof IntRangeType;
-        if ($isNonZeroInt) {
+        if ($this->isNonZeroInt($types)) {
             return new SchemaType(type: 'int', not: ['const' => 0]);
         }
 
-        $allBuiltin = array_reduce($types, static fn ($carry, $t): bool => $carry && $t instanceof BuiltinType, true);
-
         if ($type instanceof UnionType) {
-            if ($allBuiltin) {
+            $builtinTypes = array_filter($types, static fn (Type $part): bool => $part instanceof BuiltinType);
+            $otherTypes = array_filter($types, static fn (Type $part): bool => !$part instanceof BuiltinType);
+
+            if ($otherTypes === []) {
                 $mappableTypes = array_values(array_filter(
-                    array_map(static fn (Type $t): string => (string) $t, $types),
+                    array_map(static fn (Type $part): string => (string) $part, $types),
                     $this->typeMapper->hasOpenApiType(...),
                 ));
 
                 return new SchemaType(type: [] === $mappableTypes ? null : $mappableTypes);
             }
 
-            $builtinTypes = array_filter($types, static fn (Type $t): bool => $t instanceof BuiltinType);
-            $otherTypes = array_filter($types, static fn (Type $t): bool => !$t instanceof BuiltinType);
-
-            $oneOf = [];
+            $members = [];
             if ($builtinTypes !== []) {
                 $builtinSchema = new SchemaType(
-                    type: array_values(array_map(static fn (Type $t): string => (string) $t, $builtinTypes)),
+                    type: array_values(array_map(static fn (Type $part): string => (string) $part, $builtinTypes)),
                 );
                 $this->applyNativeTypeMapping($builtinSchema);
-                $oneOf[] = $builtinSchema;
+                $members[] = $builtinSchema;
             }
 
             foreach ($otherTypes as $otherType) {
-                $oneOf[] = $this->mapType($otherType);
+                $members[] = $this->mapType($otherType);
             }
 
-            return new SchemaType(oneOf: $oneOf);
+            // integer ranges may overlap or touch, and a value in two of them would fail `oneOf`
+            $intRanges = array_filter($otherTypes, static fn (Type $part): bool => $part instanceof IntRangeType);
+            if (count($intRanges) > 1) {
+                array_walk($members, $this->applyNativeTypeMapping(...));
+
+                return new SchemaType(anyOf: $members);
+            }
+
+            return new SchemaType(oneOf: $members);
         }
 
         if ($type instanceof IntersectionType) {
@@ -329,6 +356,23 @@ class TypeResolver implements LoggerAwareInterface
         }
 
         return new SchemaType();
+    }
+
+    /**
+     * Whether a union's parts are exactly `int<min, -1>` and `int<1, max>`, in either order.
+     *
+     * @param list<Type> $types
+     */
+    protected function isNonZeroInt(array $types): bool
+    {
+        if (2 !== count($types) || !$types[0] instanceof IntRangeType || !$types[1] instanceof IntRangeType) {
+            return false;
+        }
+
+        $bounds = array_map(static fn (IntRangeType $range): array => [$range->getFrom(), $range->getTo()], $types);
+        sort($bounds);
+
+        return [[\PHP_INT_MIN, -1], [1, \PHP_INT_MAX]] === $bounds;
     }
 
     /**
@@ -350,16 +394,10 @@ class TypeResolver implements LoggerAwareInterface
     protected function mapCollectionType(CollectionType $type): SchemaType
     {
         if ($type->isList() || $type->getCollectionKeyType() instanceof UnionType) {
-            $itemType = $this->mapType($type->getCollectionValueType());
-            $this->applyNativeTypeMapping($itemType);
-
-            return new SchemaType(type: 'array', items: $itemType);
+            return new SchemaType(type: 'array', items: $this->mapNestedType($type->getCollectionValueType()));
         }
 
-        $valueSchema = $this->mapType($type->getCollectionValueType());
-        $this->applyNativeTypeMapping($valueSchema);
-
-        return new SchemaType(type: 'object', additionalProperties: $valueSchema);
+        return new SchemaType(type: 'object', additionalProperties: $this->mapNestedType($type->getCollectionValueType()));
     }
 
     protected function mapArrayShape(ArrayShapeType $type): SchemaType
@@ -367,19 +405,14 @@ class TypeResolver implements LoggerAwareInterface
         $shape = $type->getShape();
 
         if (array_is_list($shape)) {
-            $itemType = $this->mapType($type->getCollectionValueType());
-            $this->applyNativeTypeMapping($itemType);
-
-            return new SchemaType(type: 'array', items: $itemType);
+            return new SchemaType(type: 'array', items: $this->mapNestedType($type->getCollectionValueType()));
         }
 
         $properties = [];
         $required = [];
         foreach ($shape as $name => $member) {
             $propertyName = (string) $name;
-            $propertySchema = $this->mapType($member['type']);
-            $this->applyNativeTypeMapping($propertySchema);
-            $properties[$propertyName] = $propertySchema;
+            $properties[$propertyName] = $this->mapNestedType($member['type']);
 
             if (!($member['optional'] ?? false)) {
                 $required[] = $propertyName;
@@ -399,28 +432,46 @@ class TypeResolver implements LoggerAwareInterface
     }
 
     /**
+     * A type nested in another, an item, a map value or a shape's property, mapped to its OpenAPI type.
+     */
+    protected function mapNestedType(Type $type): SchemaType
+    {
+        $schemaType = $this->mapType($type);
+        $this->applyNativeTypeMapping($schemaType);
+
+        return $schemaType;
+    }
+
+    /**
      * Apply native PHP type to OpenAPI type/format mapping in-place.
      */
     protected function applyNativeTypeMapping(SchemaType $schema): void
     {
-        if (is_string($schema->type)) {
-            $mapped = $this->typeMapper->map($schema->type);
-            if ($mapped === null) {
-                // not a native type — leave as-is (likely a FQCN for ref resolution)
-            } elseif ('mixed' === $mapped['type']) {
-                $schema->type = null;
-            } else {
-                $schema->type = $mapped['type'];
-                if ($mapped['format'] !== null && $schema->format === null) {
-                    $schema->format = $mapped['format'];
-                }
-            }
-        } elseif (is_array($schema->type)) {
+        if (is_array($schema->type)) {
             /** @var list<string> $mapped neither array_map() nor toSpecTypes() change a list's shape */
             $mapped = $this->typeMapper->toSpecTypes(
-                array_map(static fn ($t): string => strtolower((string) $t), $schema->type),
+                array_map(static fn ($part): string => strtolower((string) $part), $schema->type),
             );
             $schema->type = $mapped;
+
+            return;
+        }
+
+        $mapped = is_string($schema->type) ? $this->typeMapper->map($schema->type) : null;
+        if ($mapped === null) {
+            // not a native type, and most likely a class name for the ref resolution
+            return;
+        }
+
+        if ('mixed' === $mapped['type']) {
+            $schema->type = null;
+
+            return;
+        }
+
+        $schema->type = $mapped['type'];
+        if ($mapped['format'] !== null && $schema->format === null) {
+            $schema->format = $mapped['format'];
         }
     }
 
@@ -429,18 +480,14 @@ class TypeResolver implements LoggerAwareInterface
      */
     protected function getReflectionType(\Reflector $reflector): ?Type
     {
-        $subject = $reflector instanceof \ReflectionClass
-            ? $reflector->getName()
-            : (
-                $reflector instanceof \ReflectionMethod
-                ? $reflector->getReturnType()
-                : (method_exists($reflector, 'getType') ? $reflector->getType() : null)
-            );
+        $subject = match (true) {
+            $reflector instanceof \ReflectionClass => $reflector->getName(),
+            $reflector instanceof \ReflectionMethod => $reflector->getReturnType(),
+            default => method_exists($reflector, 'getType') ? $reflector->getType() : null,
+        };
 
         try {
-            $typeContext = (new TypeContextFactory())->createFromReflection($reflector);
-
-            return (new ReflectionTypeResolver())->resolve($subject, $typeContext);
+            return $this->declaredTypeResolver->resolve($subject, $this->declaredTypeContexts->createFromReflection($reflector));
         } catch (UnsupportedException) {
             return null;
         }
