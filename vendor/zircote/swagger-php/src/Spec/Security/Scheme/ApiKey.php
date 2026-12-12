@@ -11,6 +11,27 @@ use OpenApi\Spec as OA;
 /**
  * An API key security scheme (header, query, or cookie).
  *
+ * Allows to shorten this:
+ *
+ * ```php
+ * #[OA\Security\Scheme(
+ *     component: 'apiKey',
+ *     type: 'apiKey',
+ *     name: 'X-API-Key',
+ *     in: 'header',
+ * )]
+ * ```
+ *
+ * to this:
+ *
+ * ```php
+ * #[OA\Security\Scheme\ApiKey(
+ *     component: 'apiKey',
+ *     name: 'X-API-Key',
+ *     in: 'header',
+ * )]
+ * ```
+ *
  * @see [Security Scheme Object](https://spec.openapis.org/oas/v3.1.1.html#security-scheme-object)
  */
 #[\Attribute(\Attribute::TARGET_CLASS | \Attribute::IS_REPEATABLE)]
@@ -29,6 +50,7 @@ class ApiKey extends OA\Security\Scheme
         ?array $x = null,
         ?array $attachables = null,
         ?OA\Fan $fan = null,
+        ?bool $deprecated = null,
     ) {
         parent::__construct(
             securityScheme: $securityScheme,
@@ -40,6 +62,7 @@ class ApiKey extends OA\Security\Scheme
             x: $x,
             attachables: $attachables,
             fan: $fan,
+            deprecated: $deprecated,
         );
     }
 }

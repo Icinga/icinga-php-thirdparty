@@ -28,6 +28,8 @@ class SchemaType
      * @param int|float|null           $maximum              Numeric maximum
      * @param array<string, self>|null $properties           Named properties (from array shapes)
      * @param list<string>|null        $required             Required property names (from array shapes)
+     * @param int|null                 $minLength            String minimum length
+     * @param self|null                $unmatched            For a class ref: the type to use where the class matches no component
      */
     public function __construct(
         public string|array|null $type = null,
@@ -43,7 +45,25 @@ class SchemaType
         public int|float|null $maximum = null,
         public ?array $properties = null,
         public ?array $required = null,
+        public ?int $minLength = null,
+        public ?self $unmatched = null,
     ) {
+    }
+
+    /**
+     * A clone holds clones of the types nested in it, so changing it leaves the original alone.
+     */
+    public function __clone()
+    {
+        $copy = static fn (self $type): self => clone $type;
+
+        $this->items = $this->items instanceof self ? clone $this->items : null;
+        $this->additionalProperties = $this->additionalProperties instanceof self ? clone $this->additionalProperties : $this->additionalProperties;
+        $this->oneOf = $this->oneOf === null ? null : array_map($copy, $this->oneOf);
+        $this->allOf = $this->allOf === null ? null : array_map($copy, $this->allOf);
+        $this->anyOf = $this->anyOf === null ? null : array_map($copy, $this->anyOf);
+        $this->properties = $this->properties === null ? null : array_map($copy, $this->properties);
+        $this->unmatched = $this->unmatched instanceof self ? clone $this->unmatched : null;
     }
 
     /**

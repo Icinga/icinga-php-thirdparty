@@ -57,6 +57,20 @@ class TypeMapper
     }
 
     /**
+     * The OpenAPI type of a backed enum's values, or `null` for a unit enum.
+     *
+     * @param \ReflectionEnum<\UnitEnum> $enum
+     */
+    public static function enumType(\ReflectionEnum $enum): ?string
+    {
+        return match ($enum->getBackingType()?->getName()) {
+            'int' => 'integer',
+            'string' => 'string',
+            default => null,
+        };
+    }
+
+    /**
      * Map a native PHP type to its OpenAPI type and optional format.
      *
      * @return array{type: string, format: string|null}|null null if the type has no OpenAPI representation
@@ -75,10 +89,6 @@ class TypeMapper
             return ['type' => $mapped[0], 'format' => $mapped[1]];
         }
 
-        if ('mixed' === $mapped) {
-            return ['type' => 'mixed', 'format' => null];
-        }
-
         return ['type' => $mapped, 'format' => null];
     }
 
@@ -87,9 +97,7 @@ class TypeMapper
      */
     public function toSpecType(string $type): string
     {
-        $mapped = array_key_exists(strtolower($type), self::NATIVE_TYPE_MAP)
-            ? self::NATIVE_TYPE_MAP[strtolower($type)]
-            : $type;
+        $mapped = self::NATIVE_TYPE_MAP[strtolower($type)] ?? $type;
 
         return is_array($mapped) ? $mapped[0] : $mapped;
     }
