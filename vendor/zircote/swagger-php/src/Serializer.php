@@ -11,13 +11,15 @@ use Symfony\Component\Yaml\Yaml;
 
 /**
  * Allows to serialize/de-serialize annotations from/to JSON.
+ *
+ * @deprecated since 7.0, removed in 8.0
  */
 class Serializer
 {
     /**
      * @var list<class-string<OA\AbstractAnnotation>>
      */
-    private static array $VALID_ANNOTATIONS = [
+    protected static array $VALID_ANNOTATIONS = [
         OA\AdditionalProperties::class,
         OA\Attachable::class,
         OA\Components::class,

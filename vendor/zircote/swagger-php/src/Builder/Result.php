@@ -62,6 +62,9 @@ class Result
         return $this->files;
     }
 
+    /**
+     * @deprecated since 7.0, removed in 8.0 - use {@see Result::specification()} instead
+     */
     public function openApi(): ?OpenApi
     {
         return $this->openApi;
@@ -88,7 +91,7 @@ class Result
     /**
      * @return list<array{level: string, message: string}>
      *
-     * @deprecated since 6.16, removed in 8.0 - attach a logger via {@see Builder::setLogger()}; it already receives these
+     * @deprecated since 6.16, removed in 8.0 - pass a logger to the {@see Builder} constructor; it already receives these
      */
     public function log(): array
     {
@@ -98,27 +101,21 @@ class Result
     /**
      * @return list<string>
      *
-     * @deprecated since 6.16, removed in 8.0 - attach a logger via {@see Builder::setLogger()}; it already receives these
+     * @deprecated since 6.16, removed in 8.0 - pass a logger to the {@see Builder} constructor; it already receives these
      */
     public function warnings(): array
     {
-        return array_column(
-            array_filter($this->log, fn (array $entry): bool => $entry['level'] === 'warning'),
-            'message'
-        );
+        return $this->messages('warning');
     }
 
     /**
      * @return list<string>
      *
-     * @deprecated since 6.16, removed in 8.0 - attach a logger via {@see Builder::setLogger()}; it already receives these
+     * @deprecated since 6.16, removed in 8.0 - pass a logger to the {@see Builder} constructor; it already receives these
      */
     public function errors(): array
     {
-        return array_column(
-            array_filter($this->log, fn (array $entry): bool => $entry['level'] === 'error'),
-            'message'
-        );
+        return $this->messages('error');
     }
 
     /**
@@ -175,5 +172,18 @@ class Result
         if (file_put_contents($filename, $content) === false) {
             throw new OpenApiException('Failed to save to "' . $filename . '"');
         }
+    }
+
+    /**
+     * The messages logged at one level.
+     *
+     * @return list<string>
+     */
+    protected function messages(string $level): array
+    {
+        return array_column(
+            array_filter($this->log, static fn (array $entry): bool => $entry['level'] === $level),
+            'message'
+        );
     }
 }

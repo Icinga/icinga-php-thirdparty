@@ -13,13 +13,13 @@ namespace OpenApi\Spec;
  * of the OpenAPI document. The Components attribute itself is not emitted — its children
  * are promoted to their respective Specification buckets.
  *
- * Any attribute given a `component:` key is a root on its own and needs no wrapper. The
- * wrapper remains for the historic spellings — a Header or Example keyed by `header`/`example`
+ * Any attribute given a `component:` name is a root on its own and needs no wrapper. The
+ * wrapper remains for the historic spellings — a Header or Example named by `header`/`example`
  * — and for grouping several components on one class.
  *
  * On a class it also makes a holder: each member declares a component of its own, and one
- * without a key is named after the member, the way a class names its own. A component declared
- * on a member needs the holder; without it, a keyed one is left out with a warning.
+ * without a name is named after the member, the way a class names its own. A component declared
+ * on a member needs the holder; without it, a named one is left out with an error.
  *
  *   #[Components]
  *   class SharedComponents {
@@ -50,6 +50,7 @@ class Components extends AbstractAttribute
      * @param array<string,mixed>|null $x               Vendor extensions (x-* properties)
      * @param list<Attachable>|null    $attachables     Reusable custom attachable attributes
      * @param Fan|null                 $fan             Where this attribute goes when more than one attribute could hold it
+     * @param list<Callback>           $callbacks       Reusable callbacks
      */
     public function __construct(
         public array $schemas = [],
@@ -65,6 +66,7 @@ class Components extends AbstractAttribute
         ?array $x = null,
         ?array $attachables = null,
         ?Fan $fan = null,
+        public array $callbacks = [],
     ) {
         parent::__construct(x: $x, attachables: $attachables, fan: $fan);
     }

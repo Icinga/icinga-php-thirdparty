@@ -10,9 +10,12 @@ use OpenApi\Annotations as OA;
 use OpenApi\Attributes as OAT;
 use OpenApi\Utils\DocBlockParser;
 
+/**
+ * @deprecated since 7.0, removed in 8.0
+ */
 trait DocblockTrait
 {
-    private ?DocBlockParser $docBlockParser = null;
+    protected ?DocBlockParser $docBlockParser = null;
 
     /**
      * An annotation is a docblock root if it is the top-level / outermost annotation in a PHP docblock.
@@ -84,12 +87,20 @@ trait DocblockTrait
         return $this->docBlockParser()->extractExample($docblock);
     }
 
+    /**
+     * @param array<string> $types
+     */
+    public function castExample(string $example, array $types, bool $nullable): mixed
+    {
+        return $this->docBlockParser()->castExample($example, $types, $nullable);
+    }
+
     public function isDeprecated(?string $docblock): bool
     {
         return $this->docBlockParser()->isDeprecated($docblock);
     }
 
-    private function docBlockParser(): DocBlockParser
+    protected function docBlockParser(): DocBlockParser
     {
         return $this->docBlockParser ??= new DocBlockParser();
     }

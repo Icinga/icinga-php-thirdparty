@@ -16,6 +16,8 @@ use Psr\Log\LoggerInterface;
  * Contexts are nested to reflect the code/parsing hierarchy. They include useful metadata
  * which the processors can use to augment the annotations.
  *
+ * @deprecated since 7.0, removed in 8.0
+ *
  * @property string|null                      $comment     The PHP DocComment
  * @property string|null                      $filename
  * @property int|null                         $line
@@ -287,7 +289,7 @@ class Context implements \Stringable
      *
      * @return class-string
      */
-    private function asClassString(string $name): string
+    protected function asClassString(string $name): string
     {
         /** @var class-string $className */
         $className = $name;

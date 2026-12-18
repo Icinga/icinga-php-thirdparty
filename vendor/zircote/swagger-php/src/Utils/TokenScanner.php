@@ -6,6 +6,7 @@
 
 namespace OpenApi\Utils;
 
+use OpenApi\Contracts\SourceInspectorInterface;
 use PhpParser\Error;
 use PhpParser\Node\Expr\Variable;
 use PhpParser\Node\Stmt;
@@ -13,6 +14,7 @@ use PhpParser\Node\Stmt\Class_;
 use PhpParser\Node\Stmt\ClassLike;
 use PhpParser\Node\Stmt\ClassMethod;
 use PhpParser\Node\Stmt\Enum_;
+use PhpParser\Node\Stmt\GroupUse;
 use PhpParser\Node\Stmt\Interface_;
 use PhpParser\Node\Stmt\Namespace_;
 use PhpParser\Node\Stmt\Trait_;
@@ -21,6 +23,12 @@ use PhpParser\ParserFactory;
 
 /**
  * High-level, PHP-token-based, scanner.
+ *
+ * Answers {@see SourceInspectorInterface} by parsing the file a class is declared in. A class
+ * without a readable file, internal or from `eval()`, owns every member declared on it, and uses
+ * no trait as far as the scanner can tell.
+ *
+ * @deprecated since 7.6, removed in 8.0 - use `SourceInspector`
  *
  * @phpstan-type ScannerDetails array{
  *     uses: array<string, class-string>,
@@ -32,7 +40,7 @@ use PhpParser\ParserFactory;
  *     consts: list<string>,
  * }
  */
-class TokenScanner
+class TokenScanner implements SourceInspectorInterface
 {
     /** @var array<string, array<class-string, ScannerDetails>> */
     protected array $cache = [];
@@ -62,13 +70,10 @@ class TokenScanner
             throw new \RuntimeException($error->getMessage(), $error->getCode(), $error);
         }
 
-        $result = [];
-        $result += $this->collect_stmts($stmts, '');
+        $result = $this->collect_stmts($stmts, '');
         foreach ($stmts as $stmt) {
             if ($stmt instanceof Namespace_) {
-                $namespace = (string) $stmt->name;
-
-                $result += $this->collect_stmts($stmt->stmts, $namespace);
+                $result += $this->collect_stmts($stmt->stmts, (string) $stmt->name);
             }
         }
 
@@ -89,14 +94,48 @@ class TokenScanner
     public function detailsFor(\ReflectionClass $class): ?array
     {
         $filename = $class->getFileName();
-        // internal classes have no file, and a class from `eval()` names one that does not exist
-        if ($filename === false || !is_file($filename)) {
+        // internal classes have no file, and a class from `eval()` names one that does not exist;
+        // a scanned file is answered from the cache without touching the filesystem again
+        if ($filename === false || (!isset($this->cache[$filename]) && !is_file($filename))) {
             return null;
         }
 
-        $results = $this->scanFile($filename);
+        return $this->scanFile($filename)[$class->getName()] ?? null;
+    }
 
-        return $results[$class->getName()] ?? null;
+    public function classesIn(string $filename): array
+    {
+        return array_keys($this->scanFile($filename));
+    }
+
+    public function declares(\ReflectionClass $class, \ReflectionMethod|\ReflectionProperty|\ReflectionClassConstant $member): bool
+    {
+        if ($member->getDeclaringClass()->getName() !== $class->getName()) {
+            return false;
+        }
+
+        // reflection reports a trait's member as declared by the class using it
+        $details = $this->detailsFor($class);
+        $declared = match (true) {
+            $details === null => null,
+            $member instanceof \ReflectionMethod => $details['methods'],
+            $member instanceof \ReflectionProperty => $details['properties'],
+            default => $details['consts'],
+        };
+
+        return $declared === null || in_array($member->getName(), $declared, true);
+    }
+
+    public function directTraits(\ReflectionClass $class): array
+    {
+        $traits = [];
+        foreach ($this->detailsFor($class)['traits'] ?? [] as $name) {
+            if (trait_exists($name) || class_exists($name)) {
+                $traits[] = new \ReflectionClass($name);
+            }
+        }
+
+        return $traits;
     }
 
     /**
@@ -135,6 +174,9 @@ class TokenScanner
         $result = [];
         foreach ($stmts as $stmt) {
             switch ($stmt::class) {
+                case GroupUse::class:
+                    $uses += $this->collect_group_uses($stmt);
+                    break;
                 case Use_::class:
                     $uses += $this->collect_uses($stmt);
                     break;
@@ -152,6 +194,26 @@ class TokenScanner
         }
 
         return $result;
+    }
+
+    /**
+     * @return array<string, class-string>
+     */
+    protected function collect_group_uses(GroupUse $stmt): array
+    {
+        $uses = [];
+        foreach ($stmt->uses as $use) {
+            $type = $use->type === Use_::TYPE_UNKNOWN ? $stmt->type : $use->type;
+            if ($type !== Use_::TYPE_NORMAL) {
+                continue;
+            }
+
+            /** @var class-string $name */
+            $name = $stmt->prefix . '\\' . $use->name;
+            $uses[(string) $use->getAlias()] = $name;
+        }
+
+        return $uses;
     }
 
     /**
@@ -196,8 +258,8 @@ class TokenScanner
         }
 
         foreach ($stmt->getConstants() as $const) {
-            foreach ($const->consts as $c) {
-                $details['consts'][] = (string) $c->name;
+            foreach ($const->consts as $constant) {
+                $details['consts'][] = (string) $constant->name;
             }
         }
 
@@ -219,8 +281,9 @@ class TokenScanner
         }
 
         // promoted properties
-        if (($ctor = $stmt->getMethod('__construct')) instanceof ClassMethod) {
-            foreach ($ctor->getParams() as $param) {
+        $constructor = $stmt->getMethod('__construct');
+        if ($constructor instanceof ClassMethod) {
+            foreach ($constructor->getParams() as $param) {
                 if ($param->flags && $param->var instanceof Variable && is_string($param->var->name)) {
                     $details['properties'][] = $param->var->name;
                 }

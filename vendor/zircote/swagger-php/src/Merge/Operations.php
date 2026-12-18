@@ -97,19 +97,17 @@ class Operations implements MergerInterface, LoggerAwareInterface
         $survivor->responses = $this->keyed($survivor->responses, $later->responses, $this->responseKey(...), 'response', $mode, $conflicts);
 
         if ($conflicts !== []) {
-            $this->logger?->warning(sprintf(
-                '%s; %s set differently',
-                $this->collision($earlier, $later, $mode->outcome()),
-                implode(', ', array_unique($conflicts)),
-            ));
+            $this->logger?->warning($this->collision($earlier, $later, $mode->outcome(), implode(', ', array_unique($conflicts)) . ' set differently'));
         }
 
         return $survivor;
     }
 
     /**
-     * One level deep: the public fields of two parameters or two responses, and of a
-     * parameter's schema, folded by the same rule. Deeper structure is taken whole.
+     * Two parameters or two responses folded one level deep, a parameter's schema included.
+     *
+     * Their public fields are folded by the same rule as the operation's. Deeper structure is
+     * taken whole.
      *
      * @param list<string> $conflicts
      */
@@ -156,10 +154,10 @@ class Operations implements MergerInterface, LoggerAwareInterface
      */
     protected function keyed(?array $earlier, ?array $later, callable $key, string $label, Mode $mode, array &$conflicts): ?array
     {
-        if ($later === null || $later === []) {
+        if (!$later) {
             return $earlier;
         }
-        if ($earlier === null || $earlier === []) {
+        if (!$earlier) {
             return $later;
         }
 

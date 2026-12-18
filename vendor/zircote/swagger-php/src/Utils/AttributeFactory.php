@@ -11,6 +11,7 @@ use OpenApi\Assembler\OperationMethodsTranslator;
 use OpenApi\Assembler\OptionalPropertyAttributeTranslator;
 use OpenApi\Contracts\AttributeInterface;
 use OpenApi\Contracts\AttributeTranslatorInterface;
+use OpenApi\Contracts\SourceInspectorInterface;
 use OpenApi\OpenApiException;
 use OpenApi\Spec as OA;
 use OpenApi\Specification\ComponentName;
@@ -35,7 +36,15 @@ class AttributeFactory implements LoggerAwareInterface
      */
     protected TypedList $translators;
 
-    public function __construct(protected TokenScanner $tokenScanner = new TokenScanner())
+    /**
+     * Kept so each deprecated `getTokenScanner()` call shares one parse cache.
+     */
+    protected ?TokenScanner $fallbackScanner = null;
+
+    /**
+     * @param SourceInspectorInterface $tokenScanner tells a class's own members and traits from inherited ones
+     */
+    public function __construct(protected SourceInspectorInterface $tokenScanner = new SourceInspector())
     {
         /** @var list<AttributeTranslatorInterface> $translators */
         $translators = [
@@ -47,9 +56,17 @@ class AttributeFactory implements LoggerAwareInterface
         $this->translators = new TypedList($translators);
     }
 
-    public function getTokenScanner(): TokenScanner
+    public function getSourceInspector(): SourceInspectorInterface
     {
         return $this->tokenScanner;
+    }
+
+    /**
+     * @deprecated since 7.6, removed in 8.0 - use `getSourceInspector()`
+     */
+    public function getTokenScanner(): TokenScanner
+    {
+        return $this->tokenScanner instanceof TokenScanner ? $this->tokenScanner : $this->fallbackScanner ??= new TokenScanner();
     }
 
     /**
@@ -146,13 +163,9 @@ class AttributeFactory implements LoggerAwareInterface
     public function membersOf(\ReflectionClass $class): array
     {
         $inner = [];
-        $scannerDetails = $this->tokenScanner->detailsFor($class);
 
         foreach ($class->getProperties() as $property) {
-            if ($property->isPromoted()
-                || $property->getDeclaringClass()->getName() !== $class->getName()
-                || ($scannerDetails && !in_array($property->getName(), $scannerDetails['properties'], true))
-            ) {
+            if ($property->isPromoted() || !$this->tokenScanner->declares($class, $property)) {
                 continue;
             }
 
@@ -160,7 +173,7 @@ class AttributeFactory implements LoggerAwareInterface
         }
 
         $constructor = $class->getConstructor();
-        if ($constructor) {
+        if ($constructor instanceof \ReflectionMethod) {
             foreach ($constructor->getParameters() as $parameter) {
                 array_push($inner, ...$this->fromMember($parameter));
             }
@@ -169,9 +182,7 @@ class AttributeFactory implements LoggerAwareInterface
         }
 
         foreach ($class->getReflectionConstants() as $constant) {
-            if ($constant->getDeclaringClass()->getName() !== $class->getName()
-                || ($scannerDetails && !in_array($constant->getName(), $scannerDetails['consts'], true))
-            ) {
+            if (!$this->tokenScanner->declares($class, $constant)) {
                 continue;
             }
 
@@ -203,7 +214,7 @@ class AttributeFactory implements LoggerAwareInterface
                 throw $openApiException;
             }
 
-            $this->logger->warning(sprintf('Skipping %s: %s', $this->memberLabel($member), $openApiException->getMessage()));
+            $this->logger->error(sprintf('%s cannot be read, skipped: %s', $this->memberLabel($member), $openApiException->getMessage()));
 
             return [];
         }
@@ -228,14 +239,9 @@ class AttributeFactory implements LoggerAwareInterface
      */
     public function getDirectMethods(\ReflectionClass $class): array
     {
-        $scannerDetails = $this->tokenScanner->detailsFor($class);
-
         $methods = [];
         foreach ($class->getMethods(\ReflectionMethod::IS_PUBLIC) as $method) {
-            if ($method->isConstructor()
-                || $method->getDeclaringClass()->getName() !== $class->getName()
-                || ($scannerDetails && !in_array($method->getName(), $scannerDetails['methods'], true))
-            ) {
+            if ($method->isConstructor() || !$this->tokenScanner->declares($class, $method)) {
                 continue;
             }
 
@@ -254,28 +260,17 @@ class AttributeFactory implements LoggerAwareInterface
      */
     public function getDirectInterfaces(\ReflectionClass $class): array
     {
-        $interfaces = $class->getInterfaces();
-
         $parent = $class->getParentClass();
-        if ($parent !== false) {
-            $parentInterfaceNames = array_map(
-                fn (\ReflectionClass $i): string => $i->getName(),
-                $parent->getInterfaces(),
-            );
-            $interfaces = array_filter(
-                $interfaces,
-                fn (\ReflectionClass $i): bool => !in_array($i->getName(), $parentInterfaceNames, true),
-            );
-        }
+        // both are keyed by interface name
+        $interfaces = $parent !== false
+            ? array_diff_key($class->getInterfaces(), $parent->getInterfaces())
+            : $class->getInterfaces();
 
         return array_values($interfaces);
     }
 
     /**
-     * Get traits directly used by the given class (excludes inherited trait-uses).
-     *
-     * PHP's ReflectionClass::getTraits() flattens the entire trait tree, so we
-     * must exclude traits that come from a parent class or from another trait's use.
+     * The traits the class uses itself, without those of its parents or of other traits.
      *
      * @param \ReflectionClass<object> $class
      *
@@ -283,18 +278,7 @@ class AttributeFactory implements LoggerAwareInterface
      */
     public function getDirectTraits(\ReflectionClass $class): array
     {
-        $scannerDetails = $this->tokenScanner->detailsFor($class);
-
-        if ($scannerDetails !== null) {
-            return array_values(array_filter(
-                array_map(
-                    fn (string $name): ?\ReflectionClass => class_exists($name) || trait_exists($name) ? new \ReflectionClass($name) : null,
-                    $scannerDetails['traits'],
-                ),
-            ));
-        }
-
-        return [];
+        return $this->tokenScanner->directTraits($class);
     }
 
     /**
@@ -302,7 +286,8 @@ class AttributeFactory implements LoggerAwareInterface
      *
      * An inner attribute matching one outer attribute via contained() is nested into it. Matching
      * more than one is an error, unless the inner attribute fans out to all of them. Inner
-     * attributes that find no container pass through alongside outer.
+     * attributes that find no container pass through alongside outer, and are no container for
+     * the inner attributes after them: one member's attribute does not nest into another's.
      *
      * @param  list<AttributeInterface> $outer
      * @param  list<AttributeInterface> $inner
@@ -310,6 +295,8 @@ class AttributeFactory implements LoggerAwareInterface
      */
     public function resolveHierarchy(array $outer, array $inner): array
     {
+        // kept apart from $outer while iterating, so a passing attribute is no container for the next ones
+        $passing = [];
         foreach ($inner as $innerAttribute) {
             $matches = [];
             foreach ($outer as $outerAttribute) {
@@ -320,24 +307,27 @@ class AttributeFactory implements LoggerAwareInterface
             }
 
             if ($matches === []) {
-                $outer[] = $innerAttribute;
+                $passing[] = $innerAttribute;
                 continue;
             }
 
             $this->nestIntoMatches($innerAttribute, $matches, 'Ambiguous hierarchy: %s matches multiple containers');
         }
 
-        return $outer;
+        return [...$outer, ...$passing];
     }
 
     /**
+     * The class's attributes without the named components its members declare, unless the class
+     * carries `OA\Components`.
+     *
      * A component declared on a member is one only in a class carrying `OA\Components`. Without
-     * it, the key alone does not say which is meant: on a property the same schema is the
-     * property's own, and on a method it would be a component. So a keyed component left over
+     * it, the name alone does not say which is meant: on a property the same schema is the
+     * property's own, and on a method it would be a component. So a named component left over
      * from a member is dropped, and said so.
      *
-     * A schema on a property arrives inside the `OA\Property` the shortcut adds, so its key is
-     * looked for there. Unkeyed attributes are left alone: a parent class without a schema leaves
+     * A schema on a property arrives inside the `OA\Property` the shortcut adds, so its name is
+     * looked for there. Unnamed attributes are left alone: a parent class without a schema leaves
      * its properties unabsorbed on purpose, for `Augmenter\Inheritance` to read again.
      *
      * @param list<AttributeInterface> $outer    the class's own attributes
@@ -365,9 +355,9 @@ class AttributeFactory implements LoggerAwareInterface
                 continue;
             }
 
-            $this->logger?->warning(sprintf(
-                '%s "%s" ignored, a component declared on a member needs %s on its class, in %s',
-                $component::class,
+            $this->logger?->error(sprintf(
+                '%s "%s" is declared on a member without %s on its class, ignored in %s',
+                (new \ReflectionClass($component))->getShortName(),
                 $key,
                 OA\Components::class,
                 $attribute->getSourceLocation(),
@@ -380,14 +370,16 @@ class AttributeFactory implements LoggerAwareInterface
     protected function memberLabel(\ReflectionMethod|\ReflectionProperty|\ReflectionParameter|\ReflectionClassConstant $member): string
     {
         return match (true) {
-            $member instanceof \ReflectionMethod => $member->class . '::' . $member->name . '()',
-            $member instanceof \ReflectionProperty => $member->class . '::$' . $member->name,
-            $member instanceof \ReflectionClassConstant => $member->class . '::' . $member->name,
-            default => '$' . $member->name . ' of ' . $member->getDeclaringClass()?->getName() . '::' . $member->getDeclaringFunction()->name . '()',
+            $member instanceof \ReflectionMethod => 'Method ' . $member->class . '::' . $member->name . '()',
+            $member instanceof \ReflectionProperty => 'Property ' . $member->class . '::$' . $member->name,
+            $member instanceof \ReflectionClassConstant => 'Constant ' . $member->class . '::' . $member->name,
+            default => 'Parameter $' . $member->name . ' of ' . $member->getDeclaringClass()?->getName() . '::' . $member->getDeclaringFunction()->name . '()',
         };
     }
 
     /**
+     * Report the attributes declared on a constructor, which are ignored.
+     *
      * The constructor is not a place to declare anything: only its parameters, as promoted
      * properties, are read. What sits on it is ignored, and said so; the class takes the same
      * attributes.
@@ -397,10 +389,7 @@ class AttributeFactory implements LoggerAwareInterface
     protected function reportConstructorAttributes(\ReflectionClass $class, \ReflectionMethod $constructor): void
     {
         // inherited or brought in by a trait, it is reported where it is declared
-        $scannerDetails = $this->tokenScanner->detailsFor($class);
-        if ($constructor->getDeclaringClass()->getName() !== $class->getName()
-            || ($scannerDetails && !in_array($constructor->getName(), $scannerDetails['methods'], true))
-        ) {
+        if (!$this->tokenScanner->declares($class, $constructor)) {
             return;
         }
 
@@ -409,8 +398,8 @@ class AttributeFactory implements LoggerAwareInterface
             return;
         }
 
-        $this->logger?->warning(sprintf(
-            '%s ignored on a constructor, declare %s on the class in %s',
+        $this->logger?->error(sprintf(
+            '%s on a constructor, ignored; declare %s on the class in %s',
             implode(', ', array_map(static fn (\ReflectionAttribute $attribute): string => $attribute->getName(), $attributes)),
             count($attributes) === 1 ? 'it' : 'them',
             SourceLocation::fromReflector($constructor),
@@ -498,8 +487,9 @@ class AttributeFactory implements LoggerAwareInterface
     }
 
     /**
-     * Merge one attribute into its matching unmerged sibling. Matching more than one is an error,
-     * unless the attribute fans out to all of them.
+     * Merge one attribute into its matching unmerged sibling.
+     *
+     * Matching more than one is an error, unless the attribute fans out to all of them.
      *
      * @param list<AttributeInterface> $attributes
      * @param array<int,true>          $merged
@@ -528,9 +518,10 @@ class AttributeFactory implements LoggerAwareInterface
 
     /**
      * Nest a child into the one parent it matched, or with `Fan::All` into each of several that
-     * match by the same target type: the child itself into the first, a copy into every other.
-     * Several matches are an error otherwise, and so are matches of different target types,
-     * whatever the child's `fan`.
+     * match by the same target type.
+     *
+     * The child itself goes into the first, a copy into every other. Several matches are an error
+     * otherwise, and so are matches of different target types, whatever the child's `fan`.
      *
      * @param non-empty-list<array{AttributeInterface, string, list<class-string>}> $matches parent, slot and the target types it matched by
      */
@@ -563,9 +554,10 @@ class AttributeFactory implements LoggerAwareInterface
 
     /**
      * The slot a child takes in a candidate parent, with the target types of `$targets` the
-     * candidate is an instance of, or null when it is none of them. A candidate matching
-     * several target types that name different slots is an error: the slot would be decided by
-     * the order of `$targets`.
+     * candidate is an instance of, or null when it is none of them.
+     *
+     * A candidate matching several target types that name different slots is an error: the slot
+     * would be decided by the order of `$targets`.
      *
      * @param array<class-string, string> $targets target type and slot, from `merge()` or `contained()`
      *
@@ -596,7 +588,7 @@ class AttributeFactory implements LoggerAwareInterface
     }
 
     /**
-     * An attribute as an ambiguity message names it: its class, and its component key if it has one.
+     * An attribute as an ambiguity message names it: its class, and its component name if it has one.
      */
     protected function matchLabel(AttributeInterface $attribute): string
     {
@@ -607,35 +599,31 @@ class AttributeFactory implements LoggerAwareInterface
 
     protected function nestChild(AttributeInterface $parent, AttributeInterface $child, string $slot): void
     {
-        $validateSlot = function (AttributeInterface $parent, AttributeInterface $child, string $slot): void {
-            if (!property_exists($parent, $slot)) {
-                throw OpenApiException::fromSource(
-                    sprintf('Invalid slot: "%s" not found in %s for child %s', $slot, $parent::class, $child::class),
-                    $child->getSourceLocation(),
-                );
-            }
+        $isList = str_ends_with($slot, '[]');
+        $property = $isList ? substr($slot, 0, -2) : $slot;
 
-        };
+        if (!property_exists($parent, $property)) {
+            throw OpenApiException::fromSource(
+                sprintf('Invalid slot: "%s" not found in %s for child %s', $property, $parent::class, $child::class),
+                $child->getSourceLocation(),
+            );
+        }
 
-        if (str_ends_with($slot, '[]')) {
-            $property = substr($slot, 0, -2);
-
-            $validateSlot($parent, $child, $property);
-
+        if ($isList) {
             $current = $parent->{$property} ?? [];
             $current[] = $child;
             $parent->{$property} = $current;
-        } else {
-            $validateSlot($parent, $child, $slot);
 
-            if ($parent->{$slot} instanceof AttributeInterface) {
-                throw OpenApiException::fromSource(
-                    sprintf('Duplicate merge: %s already has a %s in slot "%s"', $parent::class, $parent->{$slot}::class, $slot),
-                    $child->getSourceLocation(),
-                );
-            }
-            $parent->{$slot} = $child;
+            return;
         }
+
+        if ($parent->{$property} instanceof AttributeInterface) {
+            throw OpenApiException::fromSource(
+                sprintf('Duplicate merge: %s already has a %s in slot "%s"', $parent::class, $parent->{$property}::class, $property),
+                $child->getSourceLocation(),
+            );
+        }
+        $parent->{$property} = $child;
     }
 
     /**
@@ -653,11 +641,11 @@ class AttributeFactory implements LoggerAwareInterface
             foreach ($translator->getAttributes($reflector) as $attribute) {
                 try {
                     $instance = $attribute->newInstance();
-                } catch (\Error $e) {
+                } catch (\Error $error) {
                     throw OpenApiException::fromSource(
-                        sprintf('Failed to instantiate attribute "%s": %s', $attribute->getName(), $e->getMessage()),
+                        sprintf('Failed to instantiate attribute "%s": %s', $attribute->getName(), $error->getMessage()),
                         SourceLocation::fromReflector($reflector),
-                        $e,
+                        $error,
                     );
                 }
 
