@@ -31,20 +31,22 @@ class Docblocks implements PipeInterface
 
     public function __invoke(mixed $payload): mixed
     {
+        $payload->getWalker()->visit(AttributeInterface::class, function (AttributeInterface $attribute): void {
+            if ($attribute instanceof OA\Property) {
+                $this->augmentProperty($attribute);
+            } elseif ($attribute instanceof OA\Schema) {
+                $this->augmentSchema($attribute);
+            } elseif ($attribute instanceof OA\Parameter) {
+                $this->augmentParameterDescription($attribute);
+            } elseif ($attribute instanceof OA\Header) {
+                $this->augmentHeader($attribute);
+            }
+        });
+
         foreach ($payload->operations as $operation) {
             $this->augmentSummaryAndDescription($operation);
             $this->augmentDeprecated($operation);
             $this->augmentOperationParameters($operation);
-        }
-
-        foreach ($payload->schemas as $schema) {
-            $this->augmentDescription($schema);
-            $this->augmentDeprecated($schema);
-            $this->augmentProperties($schema);
-        }
-
-        foreach ($payload->parameters as $parameter) {
-            $this->augmentParameterDescription($parameter);
         }
 
         return null;
@@ -76,8 +78,8 @@ class Docblocks implements PipeInterface
             return;
         }
 
-        $content = $this->parser->parseDocblock($docblock);
-        if ($content === '' || Undefined::isDefault($content)) {
+        $content = $this->docblockText($docblock);
+        if ($content === null) {
             return;
         }
 
@@ -102,12 +104,10 @@ class Docblocks implements PipeInterface
             return;
         }
 
-        $content = $this->parser->parseDocblock($docblock);
-        if ($content === '' || Undefined::isDefault($content)) {
-            return;
+        $content = $this->docblockText($docblock);
+        if ($content !== null) {
+            $schema->description = $content;
         }
-
-        $schema->description = $content;
     }
 
     protected function augmentDeprecated(OA\Operation|OA\Schema $attribute): void
@@ -132,115 +132,138 @@ class Docblocks implements PipeInterface
             return;
         }
 
-        $methodDoc = $this->getDocComment($operation);
-        $paramTags = [];
-        if ($methodDoc !== null) {
-            $this->parser->parseDocblock($methodDoc, $paramTags);
-        }
-        $paramDescriptions = $paramTags['param'] ?? [];
+        $paramDescriptions = $this->paramDescriptions($this->getDocComment($operation));
 
         foreach ($operation->parameters as $parameter) {
-            $this->augmentParameterDescription($parameter, $paramDescriptions);
+            if (Undefined::isDefault($parameter->description) && $parameter->name !== null && isset($paramDescriptions[$parameter->name])) {
+                $parameter->description = $paramDescriptions[$parameter->name];
+            }
         }
     }
 
-    /**
-     * @param array<string, array{type: ?string, description: ?string}> $parentParamTags
-     */
-    protected function augmentParameterDescription(OA\Parameter $parameter, array $parentParamTags = []): void
+    protected function augmentProperty(OA\Property $property): void
     {
+        $property->schema ??= new OA\Schema();
+        if ($this->getPropertyDocComment($property->schema) !== null) {
+            return;
+        }
+
+        $docblock = $this->getDocComment($property->schema) ?? $this->getDocComment($property);
+        if ($docblock !== null) {
+            $this->augmentPropertyDocumentation($property->schema, $docblock);
+        }
+    }
+
+    protected function augmentSchema(OA\Schema $schema): void
+    {
+        if (($docblock = $this->getPropertyDocComment($schema)) !== null) {
+            $this->augmentPropertyDocumentation($schema, $docblock);
+        } elseif ($schema->getReflector() instanceof \ReflectionClass) {
+            $this->augmentDescription($schema);
+            $this->augmentDeprecated($schema);
+        }
+    }
+
+    protected function augmentHeader(OA\Header $header): void
+    {
+        if (($docblock = $this->getPropertyDocComment($header)) !== null) {
+            $this->augmentPropertyDocumentation($header, $docblock);
+        }
+    }
+
+    protected function augmentPropertyDocumentation(OA\Parameter|OA\Header|OA\Schema $attribute, string $docblock): void
+    {
+        if (Undefined::isDefault($attribute->description)) {
+            $content = $this->docblockText($docblock);
+            if ($content !== null) {
+                $attribute->description = $content;
+            } else {
+                // Descriptions embedded in @var tags need parseVarLine();
+                // parseDocblock() only extracts free text before tags.
+                $varLine = $this->parser->parseVarLine($docblock);
+                if ($varLine['description'] !== null) {
+                    $attribute->description = $varLine['description'];
+                }
+            }
+        }
+
+        if ($attribute->deprecated === null && $this->parser->isDeprecated($docblock)) {
+            $attribute->deprecated = true;
+        }
+
+        if (Undefined::isDefault($attribute->example) && $attribute->examples === null) {
+            $schema = $attribute instanceof OA\Schema ? $attribute : ($attribute->schema ?? new OA\Schema());
+            $attribute->example = $this->extractExample($schema, $docblock);
+        }
+    }
+
+    protected function augmentParameterDescription(OA\Parameter $parameter): void
+    {
+        if (($docblock = $this->getPropertyDocComment($parameter)) !== null) {
+            $this->augmentPropertyDocumentation($parameter, $docblock);
+        }
+
         if (!Undefined::isDefault($parameter->description)) {
             return;
         }
 
         $reflector = $parameter->getReflector();
-
-        if ($reflector instanceof \ReflectionParameter) {
-            $name = $reflector->getName();
-
-            // PHP 8.6+ exposes docblocks on parameters directly
-            if (method_exists($reflector, 'getDocComment') && ($doc = $reflector->getDocComment()) !== false) {
-                $varLine = $this->parser->parseVarLine($doc);
-                if ($varLine['description'] !== null) {
-                    $parameter->description = $varLine['description'];
-
-                    return;
-                }
-            }
-
-            if (isset($parentParamTags[$name]) && $parentParamTags[$name]['description'] !== null) {
-                $parameter->description = $parentParamTags[$name]['description'];
-
-                return;
-            }
-
-            $method = $reflector->getDeclaringFunction();
-            if ($method instanceof \ReflectionMethod || $method instanceof \ReflectionFunction) {
-                $tags = [];
-                $doc = $method->getDocComment();
-                if ($doc !== false) {
-                    $this->parser->parseDocblock($doc, $tags);
-                    $params = $tags['param'] ?? [];
-                    if (isset($params[$name]) && $params[$name]['description'] !== null) {
-                        $parameter->description = $params[$name]['description'];
-                    }
-                }
-            }
-
+        if (!$reflector instanceof \ReflectionParameter) {
             return;
         }
 
-        if ($parameter->name !== null && isset($parentParamTags[$parameter->name]) && $parentParamTags[$parameter->name]['description'] !== null) {
-            $parameter->description = $parentParamTags[$parameter->name]['description'];
+        // PHP 8.6+ exposes docblocks on parameters directly
+        if (method_exists($reflector, 'getDocComment') && ($doc = $reflector->getDocComment()) !== false) {
+            $varLine = $this->parser->parseVarLine($doc);
+            if ($varLine['description'] !== null) {
+                $parameter->description = $varLine['description'];
+
+                return;
+            }
+        }
+
+        $doc = $reflector->getDeclaringFunction()->getDocComment();
+        $description = $this->paramDescriptions($doc !== false ? $doc : null)[$reflector->getName()] ?? null;
+        if ($description !== null) {
+            $parameter->description = $description;
         }
     }
 
-    protected function augmentProperties(OA\Schema $schema): void
+    /**
+     * The text of a docblock before its tags, or `null` where it has none.
+     */
+    protected function docblockText(string $docblock): ?string
     {
-        $properties = $schema->properties ?? [];
+        $content = $this->parser->parseDocblock($docblock);
 
-        // Also walk properties inside allOf entries (placed there by Augmenter\Inheritance)
-        foreach ($schema->allOf ?? [] as $entry) {
-            if ($entry->properties) {
-                array_push($properties, ...$entry->properties);
-            }
+        return $content === '' || Undefined::isDefault($content) ? null : $content;
+    }
+
+    /**
+     * The descriptions a docblock's `@param` tags give, by parameter name.
+     *
+     * @return array<string, string>
+     */
+    protected function paramDescriptions(?string $docblock): array
+    {
+        if ($docblock === null) {
+            return [];
         }
 
-        foreach ($properties as $property) {
-            if (!$property instanceof OA\Property) {
-                continue;
-            }
+        $tags = [];
+        $this->parser->parseDocblock($docblock, $tags);
 
-            $property->schema ??= new OA\Schema();
+        return array_filter(array_map(static fn (array $param): ?string => $param['description'], $tags['param'] ?? []), static fn (?string $description): bool => $description !== null);
+    }
 
-            // Schema may have its own reflector (inline), otherwise fall back to
-            // the property's reflector (e.g. class constants where schema is synthetic)
-            $docblock = $this->getDocComment($property->schema) ?? $this->getDocComment($property);
-
-            if ($docblock) {
-                if (Undefined::isDefault($property->schema->description)) {
-                    $content = $this->parser->parseDocblock($docblock);
-                    if ($content !== '' && !Undefined::isDefault($content)) {
-                        $property->schema->description = $content;
-                    } else {
-                        // parseDocblock() only extracts free text before tags;
-                        // descriptions embedded in @var tags (e.g. "@var string The name") need parseVarLine()
-                        $varLine = $this->parser->parseVarLine($docblock);
-                        if ($varLine['description'] !== null) {
-                            $property->schema->description = $varLine['description'];
-                        }
-                    }
-                }
-
-                if ($property->schema->deprecated === null && $this->parser->isDeprecated($docblock)) {
-                    $property->schema->deprecated = true;
-                }
-
-                if (Undefined::isDefault($property->schema->example)) {
-                    $property->schema->example = $this->parser->extractExample($docblock) ?? Undefined::UNDEFINED;
-                }
-            }
+    protected function getPropertyDocComment(AttributeInterface $attribute): ?string
+    {
+        $reflector = $attribute->getReflector();
+        if (!$reflector instanceof \ReflectionProperty && (!$reflector instanceof \ReflectionParameter || !$reflector->isPromoted())) {
+            return null;
         }
+
+        return $this->getDocComment($attribute);
     }
 
     protected function getDocComment(AttributeInterface $attribute): ?string
@@ -279,5 +302,15 @@ class Docblocks implements PipeInterface
         $description = $this->parser->extractCommentDescription($content);
 
         return Undefined::isDefault($description) ? null : $description;
+    }
+
+    protected function extractExample(OA\Schema $schema, string $docblock): mixed
+    {
+        $example = $this->parser->extractExample($docblock);
+        if ($example === null) {
+            return Undefined::UNDEFINED;
+        }
+
+        return $this->parser->castExample($example, (array) $schema->type, $schema->nullable === true);
     }
 }

@@ -11,7 +11,10 @@ use OpenApi\Contracts\CompilerInterface;
 use OpenApi\Loggers\CollectingLogger;
 use OpenApi\Spec as OA;
 use OpenApi\Specification;
+use OpenApi\Specification\ComponentIndex;
 use OpenApi\Specification\ComponentName;
+use OpenApi\Specification\LocatedHolders;
+use OpenApi\Specification\Walker;
 use OpenApi\Undefined;
 use OpenApi\Utils\SecurityRequirement;
 use Psr\Log\LoggerInterface;
@@ -21,7 +24,10 @@ use Psr\Log\LoggerInterface;
  */
 class OpenApi31Compiler implements CompilerInterface
 {
-    protected const VERSIONS = ['3.1.0', '3.1.1', '3.1.2'];
+    /**
+     * The versions this compiler handles: any patch release of the minor.
+     */
+    protected const VERSION_PREFIX = '3.1.';
 
     /**
      * The methods a path item has an operation field for.
@@ -31,26 +37,95 @@ class OpenApi31Compiler implements CompilerInterface
     protected const OPERATION_REQUEST_BODY_METHODS = ['put', 'post', 'delete', 'patch'];
 
     /**
-     * Every type the wire format accepts as input. `null` is included for 3.0 as well, where
-     * the compiler translates it to `nullable` rather than dropping it.
+     * Every type the wire format accepts as input.
+     *
+     * `null` is included for 3.0 as well, where the compiler translates it to `nullable` rather
+     * than dropping it.
      */
     protected const SCHEMA_TYPES = ['string', 'number', 'integer', 'boolean', 'array', 'object', 'null'];
+
+    /** schema properties that are not keywords beside a `$ref`, or that compile into its form */
+    protected const NOT_REF_KEYWORDS = ['schema', 'component', 'ref', 'nullable', 'x', 'attachables'];
+
+    /** schema keywords whose `false` means the same as leaving them out */
+    protected const FALSE_BY_DEFAULT_KEYWORDS = ['deprecated', 'readOnly', 'writeOnly', 'uniqueItems'];
 
     protected const RESPONSE_KEY = OA\Response::STATUS_CODE_PATTERN;
 
     /**
      * Maps nested in another object, as container => [property => the member field keying it].
+     *
      * `Schema::$examples` is absent: it is the JSON Schema keyword, which takes a list.
+     *
+     * @var array<class-string<AttributeInterface>, array<string, string>>
      */
     protected const NESTED_MAPS = [
         OA\Response::class => ['headers' => 'header', 'links' => 'link'],
         OA\MediaType::class => ['examples' => 'example', 'encoding' => 'encoding'],
-        OA\Encoding::class => ['headers' => 'header'],
+        OA\Encoding::class => ['headers' => 'header', 'encodings' => 'encoding'],
         OA\Parameter::class => ['examples' => 'example'],
         OA\Header::class => ['examples' => 'example'],
     ];
 
+    /**
+     * The properties this version cannot carry, as class => property names.
+     *
+     * A name may key a hint for the message instead. `filter()` leaves each out of the output,
+     * where it is written under its own name, and `validateUnsupportedProperties()` warns about
+     * it. Each compiler lists all of its own, and a property that is translated or has a check of
+     * its own is not listed.
+     *
+     * @var array<class-string<OA\AbstractAttribute|Specification>, array<int|string, string>>
+     */
+    protected const UNSUPPORTED_PROPERTIES = [
+        Specification::class => ['mediaTypes'],
+        OA\OpenApi::class => ['self'],
+        OA\Server::class => ['name'],
+        OA\Tag::class => ['summary', 'parent', 'kind'],
+        OA\Flow::class => ['deviceAuthorizationUrl'],
+        OA\MediaType::class => ['itemSchema', 'prefixEncoding', 'itemEncoding'],
+        OA\Encoding::class => ['encodings', 'prefixEncoding', 'itemEncoding'],
+        OA\Discriminator::class => ['defaultMapping'],
+        OA\Security\Scheme::class => ['deprecated', 'oauth2MetadataUrl'],
+        OA\Example::class => ['serializedValue'],
+    ];
+
+    /**
+     * The values this version cannot carry, as class => property => values.
+     *
+     * `filter()` leaves a listed value out, as it does a listed property, and
+     * `validateUnsupportedValues()` warns about it.
+     *
+     * @var array<class-string<OA\AbstractAttribute>, array<string, list<string>>>
+     */
+    protected const UNSUPPORTED_VALUES = [
+        OA\Flow::class => ['flow' => ['deviceAuthorization']],
+        OA\Parameter::class => ['in' => ['querystring'], 'style' => ['cookie']],
+    ];
+
     protected CollectingLogger $logger;
+
+    /**
+     * The walker `validate()` shares between the checks, or null outside it.
+     */
+    protected ?Walker $walker = null;
+
+    /**
+     * The specification `validate()` checks, or null outside it.
+     */
+    protected ?Specification $validating = null;
+
+    /**
+     * The nearest located holder of each attribute without a location, built for the first message
+     * that needs it during `validate()`.
+     */
+    protected ?LocatedHolders $locatedHolders = null;
+
+    /**
+     * The components of the specification `validate()` checks, built for the first check that
+     * follows a reference.
+     */
+    protected ?ComponentIndex $components = null;
 
     public function __construct(?LoggerInterface $logger = null)
     {
@@ -64,52 +139,35 @@ class OpenApi31Compiler implements CompilerInterface
 
     public function supports(string $version): bool
     {
-        return in_array($version, static::VERSIONS, true);
+        return str_starts_with($version, static::VERSION_PREFIX);
     }
 
+    /**
+     * Runs the checks in `validateSpecification()`, with their visits sharing one walk.
+     *
+     * The checks register their visits through `visit()`, and all of them run in one walk of the
+     * specification once `validateSpecification()` returns. A visitor must not change the
+     * specification, since the visitors after it share the walk. A check's messages keep their
+     * order; messages from different checks come in walk order.
+     *
+     * Add checks by overriding `validateSpecification()`, not this method: a check run from an
+     * overriding `validate()` outside it still works, but walks on its own.
+     */
     public function validate(Specification $specification): array
     {
-        if (!$specification->info instanceof OA\Info) {
-            $this->logger->error('info is required');
-        } elseif ($specification->info->title === null) {
-            $this->logger->error('info.title is required in ' . $specification->info->getSourceLocation());
+        $this->walker = $specification->getWalker();
+        $this->validating = $specification;
+
+        try {
+            $this->validateSpecification($specification);
+
+            $this->walker->visitDeferred();
+        } finally {
+            $this->walker = null;
+            $this->validating = null;
+            $this->locatedHolders = null;
+            $this->components = null;
         }
-
-        $hasPaths = (bool) array_filter($specification->operations, fn (OA\Operation $op): bool => $op->path !== null);
-        $hasWebhooks = (bool) array_filter($specification->operations, fn (OA\Operation $op): bool => $op->webhook !== null);
-        $hasComponents = $specification->schemas || $specification->responses
-            || $specification->parameters || $specification->requestBodies
-            || $specification->headers || $specification->securitySchemes
-            || $specification->links || $specification->examples;
-
-        if (!$hasPaths && !$hasWebhooks && !$hasComponents) {
-            $this->logger->warning('At least one of paths, webhooks, or components is required');
-        }
-
-        if ($specification->info?->license instanceof OA\License) {
-            $license = $specification->info->license;
-            if ($license->url !== null && $license->identifier !== null) {
-                $this->logger->warning('License url and identifier are mutually exclusive in ' . $license->getSourceLocation());
-            }
-        }
-
-        $this->validateSchemas($specification);
-
-        $this->validateOperations($specification);
-
-        $this->validateOperationIds($specification);
-
-        $this->validateResponses($specification);
-
-        $this->validateMediaTypes($specification);
-
-        $this->validateNames($specification);
-
-        $this->validateVersionedComponents($specification);
-
-        $this->validateNestedNames($specification);
-
-        $this->validateSchemaExamples($specification);
 
         return $this->logger->entries();
     }
@@ -120,15 +178,126 @@ class OpenApi31Compiler implements CompilerInterface
 
         return $this->filter([
             'openapi' => $version,
+            // the list names the property, `self`, not the key
+            '$self' => $this->omitUnsupported(['self' => $specification->openapi->self], $specification->openapi)['self'] ?? null,
             'info' => $specification->info instanceof OA\Info ? $this->compileInfo($specification->info) : null,
             'servers' => array_map($this->compileServer(...), $specification->servers),
             'paths' => $this->compilePaths($specification->operations, $specification->pathItems),
-            'webhooks' => $this->compileWebhooks($specification->operations),
-            'tags' => array_map($this->compileTag(...), $specification->tags),
-            'security' => $this->compileSecurity($specification->openapi->security ?? []),
-            'externalDocs' => $specification->externalDocs ? $this->compileExternalDocs($specification->externalDocs[0]) : null,
             'components' => $this->compileComponents($specification),
+            'security' => $this->compileSecurity($specification->openapi->security ?? []),
+            'tags' => $this->compileTags($specification->tags),
+            'externalDocs' => $specification->externalDocs ? $this->compileExternalDocs($specification->externalDocs[0]) : null,
+            'webhooks' => $this->compileWebhooks($specification->operations),
         ], $specification->openapi);
+    }
+
+    /**
+     * The checks `validate()` runs.
+     *
+     * An override calls its parent's and adds its own checks.
+     */
+    protected function validateSpecification(Specification $specification): void
+    {
+        if (!$specification->info instanceof OA\Info) {
+            $this->logger->error('Document is missing info');
+        } elseif ($specification->info->title === null) {
+            $this->logger->error('Info is missing title in ' . $specification->info->getSourceLocation());
+        }
+
+        $hasPaths = (bool) array_filter($specification->operations, static fn (OA\Operation $operation): bool => $operation->path !== null);
+        $hasWebhooks = (bool) array_filter($specification->operations, static fn (OA\Operation $operation): bool => $operation->webhook !== null);
+        $hasComponents = $specification->schemas || $specification->responses
+            || $specification->parameters || $specification->requestBodies
+            || $specification->headers || $specification->securitySchemes
+            || $specification->links || $specification->examples
+            || $specification->callbacks;
+
+        if (!$hasPaths && !$hasWebhooks && !$hasComponents) {
+            $this->logger->error('Document needs at least one of paths, webhooks or components');
+        }
+
+        if ($specification->info?->license instanceof OA\License) {
+            $license = $specification->info->license;
+            if ($license->url !== null && $license->identifier !== null) {
+                $this->logger->error('License url and identifier are mutually exclusive in ' . $license->getSourceLocation());
+            }
+        }
+
+        $this->validateSchemas($specification);
+
+        $this->validateOperations($specification);
+
+        $this->validateCallbacks($specification);
+
+        $this->validateOperationIds($specification);
+
+        $this->validatePathParameters($specification);
+
+        $this->validateResponses($specification);
+
+        $this->validateMediaTypes($specification);
+
+        $this->validateNames($specification);
+
+        $this->validateUnsupportedProperties($specification, static::UNSUPPORTED_PROPERTIES);
+
+        $this->validateUnsupportedValues($specification, static::UNSUPPORTED_VALUES);
+
+        $this->validateRequirementExtensions($specification);
+
+        $this->validateNestedNames($specification);
+
+        $this->validateSchemaExamples($specification);
+
+        $this->validateReferenceSummaries($specification);
+
+        $this->validateExamples($specification);
+
+        $this->validateXmlNodeTypes($specification);
+    }
+
+    /**
+     * `dataValue` is new in 3.2, and before it is written as `value` where the example has
+     * neither `value` nor `externalValue`, which would conflict with it.
+     */
+    protected function validateExamples(Specification $specification): void
+    {
+        $this->visit($specification, OA\Example::class, function (OA\Example $example): void {
+            if ($example->dataValue === Undefined::UNDEFINED) {
+                return;
+            }
+
+            $subject = $example->example === null ? 'Example' : 'Example "' . $example->example . '"';
+            $action = $example->value === Undefined::UNDEFINED && $example->externalValue === null ? 'written as value' : 'omitted';
+            $this->logger->warning("{$subject} uses dataValue, not supported in OpenAPI " . $this->minorVersion() . ", {$action}"
+                . $this->attributeLocation($example));
+        });
+    }
+
+    /**
+     * `nodeType` is new in 3.2, and before it is written as `attribute` or `wrapped` where they say
+     * the same.
+     *
+     * See `nodeTypeFields()`.
+     */
+    protected function validateXmlNodeTypes(Specification $specification): void
+    {
+        $this->visit($specification, OA\Schema::class, function (OA\Schema $schema): void {
+            if (!$schema->xml instanceof OA\Xml || $schema->xml->nodeType === null) {
+                return;
+            }
+
+            $fields = $this->nodeTypeFields($schema->xml, $schema);
+            if ($fields === []) {
+                return;
+            }
+
+            // a field set by hand wins, so the node type is then left out
+            $field = $fields === null ? null : array_key_first($fields);
+            $action = $field !== null && $schema->xml->{$field} === null ? "written as {$field}" : 'omitted';
+            $this->logger->warning("Xml uses nodeType \"{$schema->xml->nodeType}\", not supported in OpenAPI " . $this->minorVersion() . ", {$action}"
+                . $this->attributeLocation($schema));
+        });
     }
 
     /**
@@ -176,21 +345,18 @@ class OpenApi31Compiler implements CompilerInterface
      */
     protected function compileServer(OA\Server $server): array
     {
-        $variables = null;
-        if ($server->variables) {
-            $variables = [];
-            foreach ($server->variables as $variable) {
-                if ($variable->serverVariable !== null) {
-                    $variables[$variable->serverVariable] = $this->compileServerVariable($variable);
-                }
+        $variables = [];
+        foreach ($server->variables ?? [] as $variable) {
+            if ($variable->serverVariable !== null) {
+                $variables[$variable->serverVariable] = $this->compileServerVariable($variable);
             }
-            $variables = $variables ?: null;
         }
 
         return $this->filter([
             'url' => $server->url,
             'description' => $server->description,
             'variables' => $variables,
+            'name' => $server->name,
         ], $server);
     }
 
@@ -207,14 +373,27 @@ class OpenApi31Compiler implements CompilerInterface
     }
 
     /**
+     * @param list<OA\Tag> $tags
+     *
+     * @return list<array<string,mixed>>
+     */
+    protected function compileTags(array $tags): array
+    {
+        return array_map($this->compileTag(...), $tags);
+    }
+
+    /**
      * @return array<string,mixed>
      */
     protected function compileTag(OA\Tag $tag): array
     {
         return $this->filter([
             'name' => $tag->name,
+            'summary' => $tag->summary,
             'description' => $tag->description,
             'externalDocs' => $tag->externalDocs instanceof OA\ExternalDocumentation ? $this->compileExternalDocs($tag->externalDocs) : null,
+            'parent' => $tag->parent,
+            'kind' => $tag->kind,
         ], $tag);
     }
 
@@ -236,21 +415,23 @@ class OpenApi31Compiler implements CompilerInterface
      * path. Which of two path items for one path survives is `Augmenter\Merge`'s to decide, before
      * the compiler sees either.
      *
-     * @param  list<OA\Operation>                $operations
-     * @param  list<OA\PathItem>                 $pathItems
-     * @return array<string,array<string,mixed>>
+     * @param  list<OA\Operation>                          $operations
+     * @param  list<OA\PathItem>                           $pathItems
+     * @return array<string,array<string,mixed>|\stdClass>
      */
     protected function compilePaths(array $operations, array $pathItems = []): array
     {
         $paths = [];
 
         foreach ($operations as $operation) {
-            if ($operation->path === null || !in_array($operation->method, static::OPERATION_METHODS, true)) {
+            if ($operation->path === null) {
                 continue;
             }
 
-            $paths[$operation->path] ??= [];
-            $paths[$operation->path][$operation->method] = $this->compileOperation($operation);
+            $item = $this->addOperation($paths[$operation->path] ?? [], $operation);
+            if ($item !== []) {
+                $paths[$operation->path] = $item;
+            }
         }
 
         foreach ($pathItems as $pathItem) {
@@ -258,7 +439,8 @@ class OpenApi31Compiler implements CompilerInterface
                 continue;
             }
 
-            $paths[$pathItem->path] = ($paths[$pathItem->path] ?? []) + $this->compilePathItem($pathItem);
+            // an empty path item is still a path
+            $paths[$pathItem->path] = (($paths[$pathItem->path] ?? []) + $this->compilePathItem($pathItem)) ?: new \stdClass();
         }
 
         return $paths;
@@ -273,7 +455,7 @@ class OpenApi31Compiler implements CompilerInterface
             '$ref' => $pathItem->ref,
             'summary' => $pathItem->summary,
             'description' => $pathItem->description,
-            'parameters' => array_map($this->compileParameter(...), $pathItem->parameters ?? []),
+            'parameters' => $this->compileParameters($pathItem->parameters ?? []),
             'servers' => array_map($this->compileServer(...), $pathItem->servers ?? []),
         ], $pathItem);
     }
@@ -287,15 +469,45 @@ class OpenApi31Compiler implements CompilerInterface
         $webhooks = [];
 
         foreach ($operations as $operation) {
-            if ($operation->webhook === null || !in_array($operation->method, static::OPERATION_METHODS, true)) {
+            if ($operation->webhook === null) {
                 continue;
             }
 
-            $webhooks[$operation->webhook] ??= [];
-            $webhooks[$operation->webhook][$operation->method] = $this->compileOperation($operation);
+            $item = $this->addOperation($webhooks[$operation->webhook] ?? [], $operation);
+            if ($item !== []) {
+                $webhooks[$operation->webhook] = $item;
+            }
         }
 
         return $webhooks;
+    }
+
+    /**
+     * Writes an operation into a path item, under its method.
+     *
+     * One with a method the version does not support is left out, which `validateOperations()`
+     * reports.
+     *
+     * @param  array<string,mixed> $item
+     * @return array<string,mixed>
+     */
+    protected function addOperation(array $item, OA\Operation $operation): array
+    {
+        if ($operation->method !== null && $this->supportsMethod($operation->method)) {
+            $item[$operation->method] = $this->compileOperation($operation);
+        }
+
+        return $item;
+    }
+
+    protected function supportsMethod(string $method): bool
+    {
+        return in_array($method, static::OPERATION_METHODS, true);
+    }
+
+    protected function acceptsRequestBody(string $method): bool
+    {
+        return in_array($method, static::OPERATION_REQUEST_BODY_METHODS, true);
     }
 
     /**
@@ -311,7 +523,7 @@ class OpenApi31Compiler implements CompilerInterface
                 ? $this->compileExternalDocs($operation->externalDocs)
                 : null,
             'operationId' => $operation->operationId,
-            'parameters' => array_map($this->compileParameter(...), $operation->parameters ?? []),
+            'parameters' => $this->compileParameters($operation->parameters ?? []),
             'requestBody' => $operation->requestBody instanceof OA\RequestBody
                 ? $this->compileRequestBody($operation->requestBody, $operation->method)
                 : null,
@@ -332,35 +544,74 @@ class OpenApi31Compiler implements CompilerInterface
     }
 
     /**
-     * Recursively compile callback structures, resolving any DTO objects found within.
+     * Compile an operation's callbacks: a `Callback` as one, a raw array recursively, resolving
+     * any DTO objects found within.
      *
      * @param  array<string,mixed> $callbacks
      * @return array<string,mixed>
      */
     protected function compileCallbacks(array $callbacks): array
     {
-        return array_map($this->compileCallbackValue(...), $callbacks);
+        // a callback left out compiles to nothing, and is dropped rather than written as an empty list
+        return array_filter(array_map($this->compileCallbackValue(...), $callbacks), static fn (mixed $value): bool => $value !== []);
+    }
+
+    /**
+     * A callback's one expression, with a path item holding its operations, each written the way
+     * a path's are. `validateCallbacks()` reports what `addOperation()` leaves out.
+     *
+     * @return array<string,mixed>
+     */
+    protected function compileCallback(OA\Callback $callback): array
+    {
+        if ($callback->ref !== null) {
+            // a Reference Object takes no extensions
+            return ['$ref' => $callback->ref];
+        }
+
+        if ($callback->expression === null) {
+            return [];
+        }
+
+        $item = [];
+        foreach ($callback->operations ?? [] as $operation) {
+            $item = $this->addOperation($item, $operation);
+        }
+
+        // an empty path item is still the expression
+        return $this->filter([$callback->expression => $item ?: new \stdClass()], $callback);
     }
 
     protected function compileCallbackValue(mixed $value): mixed
     {
-        if ($value instanceof OA\Operation) {
-            return $this->compileOperation($value);
-        }
-        if ($value instanceof OA\RequestBody) {
-            return $this->compileRequestBody($value);
-        }
-        if ($value instanceof OA\Response) {
-            return $this->compileResponse($value);
-        }
-        if ($value instanceof OA\Schema) {
-            return $this->compileSchema($value);
-        }
-        if (is_array($value)) {
-            return array_map($this->compileCallbackValue(...), $value);
-        }
+        return match (true) {
+            $value instanceof OA\Callback => $this->compileCallback($value),
+            $value instanceof OA\Operation => $this->compileOperation($value),
+            $value instanceof OA\RequestBody => $this->compileRequestBody($value),
+            $value instanceof OA\Response => $this->compileResponse($value),
+            $value instanceof OA\Schema => $this->compileSchema($value),
+            is_array($value) => array_map($this->compileCallbackValue(...), $value),
+            default => $value,
+        };
+    }
 
-        return $value;
+    /**
+     * @param  list<OA\Parameter>        $parameters
+     * @return list<array<string,mixed>>
+     */
+    protected function compileParameters(array $parameters): array
+    {
+        return array_values(array_map($this->compileParameter(...), array_filter($parameters, $this->carriesLocation(...))));
+    }
+
+    /**
+     * `in` is required, so a parameter in a location the version cannot carry is left out whole.
+     *
+     * A reference has the location of the component it points to, from `Augmenter\Parameters`.
+     */
+    protected function carriesLocation(OA\Parameter $parameter): bool
+    {
+        return $parameter->in === null || $this->omitUnsupported(['in' => $parameter->in], $parameter) !== [];
     }
 
     /**
@@ -395,7 +646,7 @@ class OpenApi31Compiler implements CompilerInterface
      */
     protected function compileRequestBody(OA\RequestBody $body, ?string $method = null): array|\stdClass|null
     {
-        if ($method && !in_array($method, static::OPERATION_REQUEST_BODY_METHODS)) {
+        if ($method && !$this->acceptsRequestBody($method)) {
             return null;
         }
 
@@ -474,17 +725,22 @@ class OpenApi31Compiler implements CompilerInterface
     }
 
     /**
-     * @return array<string,mixed>
+     * A media type with nothing set is still an object: `application/json: {}`.
+     *
+     * @return array<string,mixed>|\stdClass
      */
-    protected function compileMediaType(OA\MediaType $mediaType): array
+    protected function compileMediaType(OA\MediaType $mediaType): array|\stdClass
     {
         $result = $this->filter([
             'schema' => $mediaType->schema instanceof OA\Schema ? $this->compileSchema($mediaType->schema) : null,
             'examples' => $this->compileKeyedMap($mediaType->examples ?? [], 'example', $this->compileExample(...)),
             'encoding' => $this->compileKeyedMap($mediaType->encoding ?? [], 'encoding', $this->compileEncoding(...)),
+            'itemSchema' => $mediaType->itemSchema instanceof OA\Schema ? $this->compileSchema($mediaType->itemSchema) : null,
+            'prefixEncoding' => $this->compilePositionalEncodings($mediaType->prefixEncoding ?? []),
+            'itemEncoding' => $mediaType->itemEncoding instanceof OA\Encoding ? $this->compilePositionalEncoding($mediaType->itemEncoding) : null,
         ], $mediaType);
 
-        return $this->withDefined($result, ['example' => $mediaType->example]);
+        return $this->withDefined($result, ['example' => $mediaType->example]) ?: new \stdClass();
     }
 
     /**
@@ -498,7 +754,31 @@ class OpenApi31Compiler implements CompilerInterface
             'style' => $encoding->style,
             'explode' => $encoding->explode,
             'allowReserved' => $encoding->allowReserved,
+            // the list names the property, `encodings`, not the key
+            'encoding' => $this->omitUnsupported(['encodings' => $this->compileKeyedMap($encoding->encodings ?? [], 'encoding', $this->compileEncoding(...))], $encoding)['encodings'] ?? null,
+            'prefixEncoding' => $this->compilePositionalEncodings($encoding->prefixEncoding ?? []),
+            'itemEncoding' => $encoding->itemEncoding instanceof OA\Encoding ? $this->compilePositionalEncoding($encoding->itemEncoding) : null,
         ], $encoding);
+    }
+
+    /**
+     * @param  list<OA\Encoding>                   $encodings
+     * @return list<array<string,mixed>|\stdClass>
+     */
+    protected function compilePositionalEncodings(array $encodings): array
+    {
+        return array_values(array_map($this->compilePositionalEncoding(...), $encodings));
+    }
+
+    /**
+     * An encoding addressed by position has no name to key it, so one with nothing set is still
+     * an object: `itemEncoding: {}`.
+     *
+     * @return array<string,mixed>|\stdClass
+     */
+    protected function compilePositionalEncoding(OA\Encoding $encoding): array|\stdClass
+    {
+        return $this->compileEncoding($encoding) ?: new \stdClass();
     }
 
     /**
@@ -531,7 +811,7 @@ class OpenApi31Compiler implements CompilerInterface
         // no attribute, so no extensions: a Reference Object takes none
         return $this->filter([
             '$ref' => $attribute->ref,
-            'summary' => $attribute instanceof OA\Example ? $attribute->summary : null,
+            'summary' => $attribute->summary,
             'description' => $attribute->description,
         ]);
     }
@@ -639,7 +919,7 @@ class OpenApi31Compiler implements CompilerInterface
             // OpenAPI extensions on schema
             'discriminator' => $schema->discriminator instanceof OA\Discriminator ? $this->compileDiscriminator($schema->discriminator) : null,
             'externalDocs' => $schema->externalDocs instanceof OA\ExternalDocumentation ? $this->compileExternalDocs($schema->externalDocs) : null,
-            'xml' => $schema->xml instanceof OA\Xml ? $this->compileXml($schema->xml) : null,
+            'xml' => $schema->xml instanceof OA\Xml ? $this->compileXml($schema->xml, $schema) : null,
         ], $schema);
 
         // without a type to add `null` to, null gets a branch of its own where there is a choice
@@ -701,9 +981,15 @@ class OpenApi31Compiler implements CompilerInterface
                 continue;
             }
 
-            $result[$property->property] = $property->schema instanceof OA\Schema
-                ? $this->compileSchema($property->schema)
-                : new \stdClass();
+            $schema = $property->schema instanceof OA\Schema ? $this->compileSchema($property->schema) : [];
+
+            // a property has no object of its own in the document, so its extensions go on its schema
+            foreach ($property->x ?? [] as $key => $value) {
+                $schema = (array) $schema;
+                $schema['x-' . $key] = $value;
+            }
+
+            $result[$property->property] = $schema ?: new \stdClass();
         }
 
         return $result;
@@ -717,21 +1003,46 @@ class OpenApi31Compiler implements CompilerInterface
         return $this->filter([
             'propertyName' => $discriminator->propertyName,
             'mapping' => $discriminator->mapping,
+            'defaultMapping' => $discriminator->defaultMapping,
         ], $discriminator);
     }
 
     /**
      * @return array<string,mixed>
      */
-    protected function compileXml(OA\Xml $xml): array
+    protected function compileXml(OA\Xml $xml, ?OA\Schema $schema = null): array
     {
+        $fields = $this->nodeTypeFields($xml, $schema) ?? [];
+
         return $this->filter([
             'name' => $xml->name,
             'namespace' => $xml->namespace,
             'prefix' => $xml->prefix,
-            'attribute' => $xml->attribute,
-            'wrapped' => $xml->wrapped,
+            'attribute' => $xml->attribute ?? $fields['attribute'] ?? null,
+            'wrapped' => $xml->wrapped ?? $fields['wrapped'] ?? null,
         ], $xml);
+    }
+
+    /**
+     * The fields that say what a node type says before 3.2, where `nodeType` is new.
+     *
+     * `attribute` and `wrapped` say it where they can: an attribute, or an array wrapped in an
+     * element. The node type a schema has by default needs no field, and a text, CDATA or absent
+     * node has no older form. A field set by hand is kept.
+     *
+     * @return array<string,bool>|null the fields to write, or null where the node type cannot be written
+     */
+    protected function nodeTypeFields(OA\Xml $xml, ?OA\Schema $schema): ?array
+    {
+        $isArray = $schema instanceof OA\Schema && $this->isArrayType($schema);
+        $default = $isArray || $schema?->getRefValue() !== null ? OA\XmlNodeType::None->value : OA\XmlNodeType::Element->value;
+
+        return match ($xml->nodeType) {
+            null, $default => [],
+            OA\XmlNodeType::Attribute->value => ['attribute' => true],
+            OA\XmlNodeType::Element->value => $isArray ? ['wrapped' => true] : null,
+            default => null,
+        };
     }
 
     /**
@@ -739,36 +1050,138 @@ class OpenApi31Compiler implements CompilerInterface
      */
     protected function compileComponents(Specification $specification): array
     {
-        return array_filter([
+        return array_filter($this->omitUnsupported([
             'schemas' => $this->compileComponentMap($specification->schemas, $this->compileSchema(...)),
             'responses' => $this->compileComponentMap($specification->responses, $this->compileResponse(...)),
-            'parameters' => $this->compileComponentMap($specification->parameters, $this->compileParameter(...)),
+            'parameters' => $this->compileComponentMap(array_values(array_filter($specification->parameters, $this->carriesLocation(...))), $this->compileParameter(...)),
             'requestBodies' => $this->compileComponentMap($specification->requestBodies, $this->compileRequestBody(...)),
             'headers' => $this->compileComponentMap($specification->headers, $this->compileHeader(...)),
             'securitySchemes' => $this->compileSecuritySchemes($specification->securitySchemes),
             'links' => $this->compileComponentMap($specification->links, $this->compileLink(...)),
             'examples' => $this->compileComponentMap($specification->examples, $this->compileExample(...)),
             'pathItems' => $this->compileComponentMap($specification->pathItems, $this->compilePathItem(...)),
-            ...$this->compileVersionedComponents($specification),
-        ]);
+            'mediaTypes' => $this->compileComponentMap($specification->mediaTypes, $this->compileMediaType(...)),
+            // one without an expression compiles to nothing, and is reported
+            'callbacks' => array_filter($this->compileComponentMap($specification->callbacks, $this->compileCallback(...)), static fn (array $callback): bool => $callback !== []),
+            ...array_combine(array_map(fn (string $key): string => 'x-' . $key, array_keys($specification->componentsX)), $specification->componentsX),
+        ], $specification));
     }
 
     /**
-     * The component buckets a later version adds. 3.1 has none past `pathItems`; 3.2 adds
-     * `mediaTypes`. Reported, not silently dropped, by `validateVersionedComponents()`.
+     * Warns about each set property in `$unsupported`, which the compile methods leave out.
      *
-     * @return array<string,mixed>
+     * Copies of one declaration produce the same message, which is logged once. A schema without a
+     * location of its own is reported at its owner's.
+     *
+     * @param array<class-string<OA\AbstractAttribute|Specification>, array<int|string, string>> $unsupported class => property names, or property name => hint
      */
-    protected function compileVersionedComponents(Specification $specification): array
+    protected function validateUnsupportedProperties(Specification $specification, array $unsupported): void
     {
-        return [];
+        if ($unsupported === []) {
+            return;
+        }
+
+        $version = $this->minorVersion();
+        $reported = [];
+        $owners = null;
+
+        $check = function (OA\AbstractAttribute|Specification $attribute) use ($specification, $unsupported, $version, &$reported, &$owners): void {
+            foreach ($unsupported as $class => $properties) {
+                if (!$attribute instanceof $class) {
+                    continue;
+                }
+
+                foreach ($properties as $property => $hint) {
+                    if (is_int($property)) {
+                        [$property, $hint] = [$hint, null];
+                    }
+
+                    if (in_array($attribute->{$property}, [null, Undefined::UNDEFINED, []], true)) {
+                        continue;
+                    }
+
+                    $location = match (true) {
+                        $attribute instanceof OA\Schema => $this->schemaLocation($attribute, $owners ??= $this->collectSchemaOwners($specification)),
+                        $attribute instanceof OA\AbstractAttribute => $this->attributeLocation($attribute),
+                        default => '',
+                    };
+                    $message = "{$this->subject($attribute)} uses {$property}, not supported in OpenAPI {$version}, omitted"
+                        . ($hint !== null ? "; {$hint}" : '')
+                        . $location;
+                    if (!isset($reported[$message])) {
+                        $reported[$message] = true;
+                        $this->logger->warning($message);
+                    }
+                }
+            }
+        };
+
+        // the walk visits attributes only, so the specification itself is checked here
+        $check($specification);
+
+        $classes = array_values(array_filter(array_keys($unsupported), static fn (string $class): bool => is_a($class, OA\AbstractAttribute::class, true)));
+
+        if ($classes !== []) {
+            $this->visit($specification, $classes, $check);
+        }
     }
 
-    protected function validateVersionedComponents(Specification $specification): void
+    /**
+     * Warns about each set value in `$unsupported`, which the compile methods leave out.
+     *
+     * @param array<class-string<OA\AbstractAttribute>, array<string, list<string>>> $unsupported class => property => values
+     */
+    protected function validateUnsupportedValues(Specification $specification, array $unsupported): void
     {
-        if ($specification->mediaTypes !== []) {
-            $this->logger->warning('mediaTypes components are not supported before OpenAPI 3.2 and will be omitted');
+        if ($unsupported === []) {
+            return;
         }
+
+        $version = $this->minorVersion();
+
+        $this->visit($specification, array_keys($unsupported), function (OA\AbstractAttribute $attribute) use ($unsupported, $version): void {
+            foreach ($unsupported as $class => $properties) {
+                if (!$attribute instanceof $class) {
+                    continue;
+                }
+
+                foreach ($properties as $property => $values) {
+                    if (in_array($attribute->{$property}, $values, true)) {
+                        $this->logger->warning("{$this->subject($attribute)} uses {$property} \"{$attribute->{$property}}\", not supported in OpenAPI {$version}, omitted"
+                            . $this->attributeLocation($attribute));
+                    }
+                }
+            }
+        });
+    }
+
+    /**
+     * A Security Requirement Object has no extensions in any version, so `x` on a requirement is
+     * never written.
+     */
+    protected function validateRequirementExtensions(Specification $specification): void
+    {
+        $this->visit($specification, OA\Security\Requirement::class, function (OA\Security\Requirement $requirement): void {
+            if ($requirement->x !== null) {
+                $this->logger->warning('Security requirement uses x, not supported in OpenAPI, omitted; the argument is removed in 8.0'
+                    . $this->attributeLocation($requirement));
+            }
+        });
+    }
+
+    /**
+     * An attribute named the way a message starts: its kind, and its name where it has one.
+     */
+    protected function subject(OA\AbstractAttribute|Specification $attribute): string
+    {
+        return match (true) {
+            $attribute instanceof Specification => 'Components',
+            $attribute instanceof OA\Schema => 'Schema' . $this->schemaLabel($attribute),
+            $attribute instanceof OA\Tag && $attribute->name !== null => 'Tag "' . $attribute->name . '"',
+            $attribute instanceof OA\MediaType && $attribute->mediaType !== null => 'Media type "' . $attribute->mediaType . '"',
+            $attribute instanceof OA\Encoding && $attribute->encoding !== null => 'Encoding "' . $attribute->encoding . '"',
+            default => (new \ReflectionClass($attribute))->getShortName(),
+        };
     }
 
     /**
@@ -783,19 +1196,19 @@ class OpenApi31Compiler implements CompilerInterface
     }
 
     /**
-     * Passing raw arrays is deprecated; use OA\Security\Requirement instances instead.
+     * Raw arrays are deprecated since 7.0 and removed in 8.0; use OA\Security\Requirement instances instead.
+     *
+     * A requirement naming no scheme makes authentication optional, and is still an object: `{}`.
      *
      * @param  list<OA\Security\Requirement|array<string,list<string>>> $security
-     * @return list<array<string,mixed>>
+     * @return list<array<string,mixed>|\stdClass>
      */
     protected function compileSecurity(array $security): array
     {
-        return array_map(static function (OA\Security\Requirement|array $item): array {
-            if ($item instanceof OA\Security\Requirement) {
-                return $item->toArray();
-            }
+        return array_map(static function (OA\Security\Requirement|array $item): array|\stdClass {
+            $requirement = $item instanceof OA\Security\Requirement ? $item->toArray() : SecurityRequirement::normalise($item);
 
-            return SecurityRequirement::normalise($item);
+            return $requirement ?: new \stdClass();
         }, $security);
     }
 
@@ -817,6 +1230,8 @@ class OpenApi31Compiler implements CompilerInterface
             'bearerFormat' => $scheme->bearerFormat,
             'openIdConnectUrl' => $scheme->openIdConnectUrl,
             'flows' => $this->compileFlows($scheme->flows ?? []),
+            'oauth2MetadataUrl' => $scheme->type === OA\SchemeType::OAuth2->value ? $scheme->oauth2MetadataUrl : null,
+            'deprecated' => $scheme->deprecated,
         ], $scheme);
     }
 
@@ -829,8 +1244,10 @@ class OpenApi31Compiler implements CompilerInterface
         $result = [];
 
         foreach ($flows as $flow) {
-            if ($flow->flow !== null) {
-                $result[$flow->flow] = $this->compileFlow($flow);
+            // the type is the flow's key, so a type the version cannot carry leaves out the flow
+            $type = $this->omitUnsupported(['flow' => $flow->flow], $flow)['flow'] ?? null;
+            if ($type !== null) {
+                $result[$type] = $this->compileFlow($flow);
             }
         }
 
@@ -846,6 +1263,7 @@ class OpenApi31Compiler implements CompilerInterface
             'authorizationUrl' => $flow->authorizationUrl,
             'tokenUrl' => $flow->tokenUrl,
             'refreshUrl' => $flow->refreshUrl,
+            'deviceAuthorizationUrl' => $flow->deviceAuthorizationUrl,
             'scopes' => $flow->scopes ?: new \stdClass(),
         ], $flow);
     }
@@ -863,18 +1281,24 @@ class OpenApi31Compiler implements CompilerInterface
             'summary' => $example->summary,
             'description' => $example->description,
             'externalValue' => $example->externalValue,
+            'serializedValue' => $example->serializedValue,
         ], $example);
 
-        return $this->withDefined($result, ['value' => $example->value]);
+        // `dataValue` stands in for `value`, unless `value` or `externalValue` is set
+        $value = $example->value === Undefined::UNDEFINED && $example->externalValue === null ? $example->dataValue : $example->value;
+
+        return $this->withDefined($result, ['value' => $value]);
     }
 
     /**
-     * Every component takes its key from one field, and a property from `property`. None can
+     * Reports components and properties without a name, and component names claimed twice.
+     *
+     * Every component takes its name from one field, and a property from `property`. None can
      * be derived from a method or a non-constructor parameter, so an attribute declared there
      * has to carry its own name — the same requirement classic enforces. `Augmenter\Names`
-     * fills the key in for anything declared on a class, so what reaches here is unnameable.
+     * fills the name in for anything declared on a class, so what reaches here is unnameable.
      *
-     * A key claimed twice is `Augmenter\Merge`'s to reduce and report, and it runs first, so a
+     * A name claimed twice is `Augmenter\Merge`'s to reduce and report, and it runs first, so a
      * repeat seen here means a `Specification` that was compiled without the pipeline.
      */
     protected function validateNames(Specification $specification): void
@@ -890,8 +1314,8 @@ class OpenApi31Compiler implements CompilerInterface
                         continue; // path-bound, keyed by its path under `paths`
                     }
 
-                    $this->logger->warning(sprintf(
-                        '%s is missing key-field: "%s" in %s',
+                    $this->logger->error(sprintf(
+                        '%s is missing the key field %s in %s',
                         $type,
                         ComponentName::keyField($component),
                         $component->getSourceLocation(),
@@ -900,89 +1324,292 @@ class OpenApi31Compiler implements CompilerInterface
                 }
 
                 if (isset($seen[$name])) {
-                    $this->logger->warning(sprintf('%s "%s" is declared more than once in %s', $type, $name, $component->getSourceLocation()));
+                    $this->logger->error(sprintf('%s "%s" is declared more than once, the last one kept in %s', $type, $name, $component->getSourceLocation()));
                 }
                 $seen[$name] = true;
             }
         }
 
-        foreach ($this->collectSchemas($specification) as $schema) {
+        $this->visit($specification, OA\Schema::class, function (OA\Schema $schema): void {
             foreach ($schema->properties ?? [] as $property) {
                 if ($property->property === null) {
-                    $this->logger->warning('Property is missing key-field: "property" in ' . $property->getSourceLocation());
+                    $this->logger->error('Property is missing the key field property' . $this->nestedLocation($property));
                 }
             }
-        }
+        });
     }
 
     /**
      * A member of one of these maps carries the key, so an entry without one cannot be placed.
+     *
      * The compiler drops it; without this it would go silently, and classic rejects the same
-     * input outright.
+     * input outright. An entry without a location of its own is reported at its holder's.
      */
     protected function validateNestedNames(Specification $specification): void
     {
-        $walker = $specification->getWalker();
 
-        foreach (static::NESTED_MAPS as $container => $maps) {
-            $walker->visit($container, function (AttributeInterface $attribute) use ($maps): void {
+        $this->visit($specification, array_keys(static::NESTED_MAPS), function (AttributeInterface $attribute): void {
+            foreach (static::NESTED_MAPS as $container => $maps) {
+                if (!$attribute instanceof $container) {
+                    continue;
+                }
+
                 foreach ($maps as $property => $keyField) {
                     foreach ($attribute->{$property} ?? [] as $item) {
                         if (($item->{$keyField} ?? null) !== null) {
                             continue;
                         }
-
-                        $this->logger->warning(sprintf(
-                            '%s is missing key-field: "%s" in %s',
+                        $this->logger->error(sprintf(
+                            '%s is missing the key field %s, omitted%s',
                             (new \ReflectionClass($item))->getShortName(),
                             $keyField,
-                            $item->getSourceLocation(),
+                            $this->nestedLocation($item),
                         ));
                     }
                 }
-            });
+            }
+        });
+    }
+
+    /**
+     * `summary` belongs to the Reference Object, so these attributes write it only beside a
+     * `$ref`.
+     *
+     * A nested attribute has no source location of its own, so the operation, path
+     * item or component holding it is reported, and the key names the attribute. Copies of
+     * one declaration produce the same message, which is logged once.
+     */
+    protected function validateReferenceSummaries(Specification $specification): void
+    {
+        $reported = [];
+        $report = function (OA\AbstractAttribute $holder, array $attributes) use (&$reported): void {
+            foreach ($this->summariesWithoutRef($attributes) as $subject) {
+                $message = "{$subject} summary is written only beside \$ref, omitted in " . $holder->getSourceLocation();
+                if (!isset($reported[$message])) {
+                    $reported[$message] = true;
+                    $this->logger->error($message);
+                }
+            }
+        };
+
+        $this->visit($specification, OA\Operation::class, function (OA\Operation $operation) use ($report): void {
+            $report($operation, [...$operation->parameters ?? [], $operation->requestBody, ...$operation->responses ?? []]);
+        });
+        // a path item's responses are copied into its operations, which report them
+        $this->visit($specification, OA\PathItem::class, function (OA\PathItem $pathItem) use ($report): void {
+            $report($pathItem, $pathItem->parameters ?? []);
+        });
+
+        $components = [
+            ...$specification->parameters,
+            ...$specification->requestBodies,
+            ...$specification->responses,
+            ...$specification->headers,
+            ...$specification->links,
+            ...$specification->securitySchemes,
+        ];
+        foreach ($components as $component) {
+            $report($component, [$component]);
         }
     }
 
     /**
+     * The attributes, and the headers and links of an inline response, that set `summary`
+     * without `$ref`, named by their key.
+     *
+     * @param  array<mixed> $attributes
+     * @return list<string>
+     */
+    protected function summariesWithoutRef(array $attributes): array
+    {
+        $subjects = [];
+        foreach ($attributes as $attribute) {
+            if (!$attribute instanceof OA\Parameter && !$attribute instanceof OA\RequestBody && !$attribute instanceof OA\Response
+                && !$attribute instanceof OA\Header && !$attribute instanceof OA\Link && !$attribute instanceof OA\Security\Scheme) {
+                continue;
+            }
+
+            if ($attribute->getRefValue() !== null) {
+                continue;
+            }
+
+            if ($attribute->summary !== null) {
+                [$kind, $key] = match (true) {
+                    $attribute instanceof OA\Parameter => ['Parameter', $attribute->name ?? $attribute->component],
+                    $attribute instanceof OA\RequestBody => ['Request body', $attribute->component],
+                    $attribute instanceof OA\Response => ['Response', $attribute->response ?? $attribute->component],
+                    $attribute instanceof OA\Header => ['Header', $attribute->header ?? $attribute->component],
+                    $attribute instanceof OA\Link => ['Link', $attribute->link ?? $attribute->component],
+                    default => ['Security scheme', $attribute->component],
+                };
+                $subjects[] = $key === null ? $kind : "{$kind} \"{$key}\"";
+            }
+
+            if ($attribute instanceof OA\Response) {
+                $subjects = [...$subjects, ...$this->summariesWithoutRef([...$attribute->headers ?? [], ...$attribute->links ?? []])];
+            }
+        }
+
+        return $subjects;
+    }
+
+    /**
      * `Schema::$examples` is the JSON Schema keyword: a list of values, as its own docblock
-     * says. An Example Object belongs to the `examples` a media type, parameter or header
+     * says.
+     *
+     * An Example Object belongs to the `examples` a media type, parameter or header
      * takes, which is a map. Nothing else catches the mix-up — the property is `?array`, so
      * `mixed` accepts an Example and the output merely looks odd.
      */
     protected function validateSchemaExamples(Specification $specification): void
     {
-        $specification->getWalker()->visit(OA\Schema::class, function (OA\Schema $schema): void {
+        $this->visit($specification, OA\Schema::class, function (OA\Schema $schema): void {
             foreach ($schema->examples ?? [] as $example) {
                 if (!$example instanceof OA\Example) {
                     continue;
                 }
-
                 $this->logger->warning(sprintf(
-                    'Schema%s: examples takes values, not Example objects, in %s',
+                    'Schema%s has Example objects in examples, which takes values%s',
                     $this->schemaLabel($schema),
-                    $example->getSourceLocation(),
+                    $this->nestedLocation($example),
                 ));
             }
         });
     }
 
+    /**
+     * Whether the schema's type is `array`, alone or among others.
+     */
+    protected function isArrayType(OA\Schema $schema): bool
+    {
+        return in_array('array', (array) $schema->type, true);
+    }
+
     protected function validateSchemas(Specification $specification): void
     {
-        $allSchemas = $this->collectSchemas($specification);
+        $owners = $this->collectSchemaOwners($specification);
 
-        foreach ($allSchemas as $schema) {
-            if ($schema->type !== null && (is_array($schema->type) ? in_array('array', $schema->type, true) : $schema->type === 'array')) {
-                if ($schema->items === null && $schema->prefixItems === null && $schema->contains === null) {
-                    $this->logger->warning('Schema' . $this->schemaLabel($schema) . ' has type "array" but no items in ' . $schema->getSourceLocation());
-                }
+        foreach ($this->collectSchemas($specification) as $schema) {
+            if ($this->isArrayType($schema) && $schema->items === null && $schema->prefixItems === null && $schema->contains === null) {
+                $this->logger->warning('Schema' . $this->schemaLabel($schema) . ' has type "array" but no items' . $this->schemaLocation($schema, $owners));
             }
 
-            $this->validateSchemaType($schema);
+            $this->validateSchemaType($schema, $owners);
+            $this->validateRefSiblings($schema, $owners);
         }
     }
 
-    protected function validateSchemaType(OA\Schema $schema): void
+    /**
+     * The property or parameter that holds each schema, for a schema without a location of its own.
+     *
+     * A schema nested in the one a member holds, such as its `items` or a `oneOf` member, belongs
+     * to that member too. A nested property is a member of its own.
+     *
+     * @return \SplObjectStorage<OA\Schema, OA\Property|OA\Parameter>
+     */
+    protected function collectSchemaOwners(Specification $specification): \SplObjectStorage
+    {
+        /** @var \SplObjectStorage<OA\Schema, OA\Property|OA\Parameter> $owners */
+        $owners = new \SplObjectStorage();
+        $specification->getWalker()->visit([OA\Property::class, OA\Parameter::class], function (OA\Property|OA\Parameter $owner) use ($owners): void {
+            if ($owner->schema instanceof OA\Schema) {
+                $this->addSchemaOwner($owners, $owner->schema, $owner);
+            }
+        });
+
+        return $owners;
+    }
+
+    /**
+     * @param \SplObjectStorage<OA\Schema, OA\Property|OA\Parameter> $owners
+     */
+    protected function addSchemaOwner(\SplObjectStorage $owners, OA\Schema $schema, OA\Property|OA\Parameter $owner): void
+    {
+        if ($owners->offsetExists($schema)) {
+            return;
+        }
+
+        $owners->offsetSet($schema, $owner);
+
+        foreach (get_object_vars($schema) as $value) {
+            foreach (is_array($value) ? $value : [$value] as $nested) {
+                if ($nested instanceof OA\Schema) {
+                    $this->addSchemaOwner($owners, $nested, $owner);
+                }
+            }
+        }
+    }
+
+    /**
+     * Warns about the keywords a schema with a `$ref` sets that its compiled form leaves out.
+     *
+     * Only an authored keyword is reported: one an augmenter filled in, such as a docblock
+     * description on a property typed with a class, is no mistake of the author's.
+     *
+     * A schema type resolution made has no location of its own, so the warning names its owner's,
+     * or none.
+     *
+     * @param \SplObjectStorage<OA\Schema, OA\Property|OA\Parameter> $owners
+     */
+    protected function validateRefSiblings(OA\Schema $schema, \SplObjectStorage $owners): void
+    {
+        if ($schema->ref === null) {
+            return;
+        }
+
+        $compiled = $this->compileSchema($schema);
+        $dropped = [];
+        foreach (get_object_vars($schema) as $keyword => $value) {
+            if (in_array($keyword, static::NOT_REF_KEYWORDS, true)
+                || !$schema->isAuthored($keyword)
+                || in_array($value, [null, Undefined::UNDEFINED, []], true)
+                || ($value === false && in_array($keyword, static::FALSE_BY_DEFAULT_KEYWORDS, true))
+                || (is_array($compiled) && array_key_exists($keyword, $compiled))
+                || $this->repeatsReferenced($schema, $keyword, $value)
+            ) {
+                continue;
+            }
+
+            $dropped[] = $keyword;
+        }
+
+        if ($dropped !== []) {
+            $this->logger->warning(sprintf(
+                'Schema%s sets %s beside $ref "%s", omitted%s',
+                $this->schemaLabel($schema),
+                implode(', ', $dropped),
+                $schema->getRefValue(),
+                $this->schemaLocation($schema, $owners),
+            ));
+        }
+    }
+
+    /**
+     * Whether a keyword beside `$ref` says what the referenced schema says already.
+     *
+     * Dropping it loses nothing. Only a reference to a component in this specification is followed.
+     */
+    protected function repeatsReferenced(OA\Schema $schema, string $keyword, mixed $value): bool
+    {
+        $ref = $schema->getRefValue();
+        if (!is_string($ref) || !str_starts_with($ref, '#/components/schemas/') || !$this->validating instanceof Specification) {
+            return false;
+        }
+
+        $this->components ??= $this->validating->buildComponentIndex();
+        $referenced = $this->components->findSchema($ref);
+
+        // a subclass of `Schema` may add fields the referenced component does not have
+        return $referenced instanceof OA\Schema
+            && $referenced->ref === null
+            && property_exists($referenced, $keyword)
+            && $referenced->{$keyword} === $value;
+    }
+
+    /**
+     * @param \SplObjectStorage<OA\Schema, OA\Property|OA\Parameter> $owners
+     */
+    protected function validateSchemaType(OA\Schema $schema, \SplObjectStorage $owners): void
     {
         if ($schema->type === null) {
             return;
@@ -993,29 +1620,80 @@ class OpenApi31Compiler implements CompilerInterface
                 continue;
             }
 
-            $this->logger->warning('Schema' . $this->schemaLabel($schema) . " has unknown type \"$type\", expecting one of " . implode(', ', static::SCHEMA_TYPES) . ' in ' . $schema->getSourceLocation());
+            $this->logger->error('Schema' . $this->schemaLabel($schema) . " has unknown type \"$type\", expecting one of " . implode(', ', static::SCHEMA_TYPES) . $this->schemaLocation($schema, $owners));
         }
     }
 
     protected function validateOperations(Specification $specification): void
     {
-        $specification->getWalker()->visit(OA\Operation::class, function (OA\Operation $operation): void {
+        $this->visit($specification, OA\Operation::class, function (OA\Operation $operation): void {
+            // one in a callback has neither, and is checked with its callback
+            if ($operation->path === null && $operation->webhook === null) {
+                return;
+            }
+
             if ($operation->method === null) {
-                if ($operation->path !== null || $operation->webhook !== null) {
-                    $this->logger->warning('Operation without a method will be omitted in ' . $operation->getSourceLocation());
+                $this->logger->error('Operation has no method, omitted in ' . $operation->getSourceLocation());
+
+                return;
+            }
+
+            if (!$this->supportsMethod($operation->method)) {
+                $this->logger->warning("Method \"{$operation->method}\" is not supported in OpenAPI " . $this->minorVersion() . ', omitted in ' . $operation->getSourceLocation());
+
+                return;
+            }
+
+            if ($operation->requestBody instanceof OA\RequestBody && !$this->acceptsRequestBody($operation->method)) {
+                $this->logger->warning("Request body is not supported for method \"{$operation->method}\" in " . $operation->getSourceLocation());
+            }
+        });
+    }
+
+    /**
+     * A callback is its expression and the operations sent to it, and each operation is keyed by
+     * its method. An operation in a callback has neither path nor webhook, so it is checked here.
+     *
+     * A callback nested in an operation carries no reflector of its own, so the operation is
+     * reported instead.
+     */
+    protected function validateCallbacks(Specification $specification): void
+    {
+        $check = function (OA\Callback $callback, OA\AbstractAttribute $holder): void {
+            if ($callback->ref !== null) {
+                if ($callback->x !== null) {
+                    $this->logger->warning('Callback extensions are not written beside $ref, omitted in ' . $holder->getSourceLocation());
                 }
 
                 return;
             }
 
-            if (!in_array($operation->method, static::OPERATION_METHODS, true)) {
-                $this->logger->warning("Method {$operation->method} is not supported in OpenAPI " . substr($this->getVersion(), 0, 3) . ' and will be omitted in ' . $operation->getSourceLocation());
+            if ($callback->expression === null) {
+                $this->logger->error('Callback is missing the key field expression, omitted in ' . $holder->getSourceLocation());
 
                 return;
             }
 
-            if ($operation->requestBody instanceof OA\RequestBody && !in_array($operation->method, static::OPERATION_REQUEST_BODY_METHODS)) {
-                $this->logger->warning("Request body not supported for method {$operation->method} in " . $operation->getSourceLocation());
+            foreach ($callback->operations ?? [] as $operation) {
+                if ($operation->method === null) {
+                    $this->logger->error('Operation in a callback has no method, omitted in ' . $holder->getSourceLocation());
+                } elseif (!$this->supportsMethod($operation->method)) {
+                    $this->logger->warning("Method \"{$operation->method}\" is not supported in a callback in OpenAPI " . $this->minorVersion() . ', omitted in ' . $holder->getSourceLocation());
+                } elseif ($operation->requestBody instanceof OA\RequestBody && !$this->acceptsRequestBody($operation->method)) {
+                    $this->logger->warning("Request body is not supported for method \"{$operation->method}\" in a callback in " . $holder->getSourceLocation());
+                }
+            }
+        };
+
+        foreach ($specification->callbacks as $callback) {
+            $check($callback, $callback);
+        }
+
+        $this->visit($specification, OA\Operation::class, function (OA\Operation $operation) use ($check): void {
+            foreach ($operation->callbacks ?? [] as $callback) {
+                if ($callback instanceof OA\Callback) {
+                    $check($callback, $operation);
+                }
             }
         });
     }
@@ -1030,13 +1708,13 @@ class OpenApi31Compiler implements CompilerInterface
     protected function validateOperationIds(Specification $specification): void
     {
         $seen = [];
-        $specification->getWalker()->visit(OA\Operation::class, function (OA\Operation $operation) use (&$seen): void {
+        $this->visit($specification, OA\Operation::class, function (OA\Operation $operation) use (&$seen): void {
             if ($operation->operationId === null || ($operation->path === null && $operation->webhook === null)) {
                 return;
             }
 
             if (isset($seen[$operation->operationId])) {
-                $this->logger->warning("operationId must be unique, found \"{$operation->operationId}\" again in " . $operation->getSourceLocation());
+                $this->logger->error("Operation \"{$operation->operationId}\" shares its operationId with another operation; operationId must be unique in " . $operation->getSourceLocation());
 
                 return;
             }
@@ -1046,24 +1724,40 @@ class OpenApi31Compiler implements CompilerInterface
     }
 
     /**
+     * `Augmenter\PathParameters` fills in what was left out, so this only fires for a
+     * `required` set by hand.
+     */
+    protected function validatePathParameters(Specification $specification): void
+    {
+        $this->visit($specification, OA\Parameter::class, function (OA\Parameter $parameter): void {
+            if ($parameter->in !== OA\ParameterIn::Path->value || $parameter->ref !== null || $parameter->required === true) {
+                return;
+            }
+            $this->logger->error("Path parameter \"{$parameter->name}\" must be required" . $this->nestedLocation($parameter));
+        });
+    }
+
+    /**
      * Only responses nested in an operation are checked, because position is what gives
-     * `Response::$response` its meaning: a status code there, and a component key in the
-     * `responses` bucket, where `components.responses.product` is a name. `isRoot()` cannot
-     * tell them apart — it is true whenever the key is set.
+     * `Response::$response` its meaning.
+     *
+     * It is a status code there, and a component name in the `responses` bucket, where
+     * `components.responses.product` is a name. `isRoot()` cannot tell them apart — it is true
+     * whenever the field is set.
      *
      * A nested response carries no reflector of its own, so the operation is reported
      * instead, which is where the reader has to go to fix it anyway.
      */
     protected function validateResponses(Specification $specification): void
     {
-        $specification->getWalker()->visit(OA\Operation::class, function (OA\Operation $operation): void {
+        $this->visit($specification, OA\Operation::class, function (OA\Operation $operation): void {
             foreach ($operation->responses ?? [] as $response) {
                 if ($response->response === null) {
                     continue;
                 }
 
                 if (preg_match(static::RESPONSE_KEY, (string) $response->response) !== 1) {
-                    $this->logger->warning("Invalid response \"{$response->response}\", expecting \"default\", a HTTP status code or a range such as \"2XX\" in " . $operation->getSourceLocation());
+                    $this->logger->error("Response \"{$response->response}\" is not \"default\", an HTTP status code or a range such as \"2XX\" in " . $operation->getSourceLocation());
                 }
             }
         });
@@ -1079,8 +1773,8 @@ class OpenApi31Compiler implements CompilerInterface
             $seen = [];
             foreach ($holder->content ?? [] as $mediaType) {
                 if ($mediaType->mediaType === null) {
-                    $this->logger->warning(sprintf(
-                        '%s is missing key-field: "mediaType" in %s; left out',
+                    $this->logger->error(sprintf(
+                        '%s is missing the key field mediaType, omitted in %s',
                         (new \ReflectionClass($mediaType))->getShortName(),
                         $holder->getSourceLocation(),
                     ));
@@ -1088,8 +1782,8 @@ class OpenApi31Compiler implements CompilerInterface
                 }
 
                 if (isset($seen[$mediaType->mediaType])) {
-                    $this->logger->warning(sprintf(
-                        'Media type "%s" is declared more than once in one content, the last one is kept, in %s',
+                    $this->logger->error(sprintf(
+                        'Media type "%s" is declared more than once in one content, the last one kept in %s',
                         $mediaType->mediaType,
                         $holder->getSourceLocation(),
                     ));
@@ -1098,11 +1792,7 @@ class OpenApi31Compiler implements CompilerInterface
             }
         };
 
-        $walker = $specification->getWalker();
-        $walker->visit(OA\Response::class, $check);
-        $walker->visit(OA\RequestBody::class, $check);
-        $walker->visit(OA\Parameter::class, $check);
-        $walker->visit(OA\Header::class, $check);
+        $this->visit($specification, [OA\Response::class, OA\RequestBody::class, OA\Parameter::class, OA\Header::class], $check);
     }
 
     /**
@@ -1119,11 +1809,31 @@ class OpenApi31Compiler implements CompilerInterface
     }
 
     /**
+     * Visits every attribute of `$classes`: in the shared walk inside `validate()`, at once outside it.
+     *
+     * Inside `validate()` the visitor runs after `validateSpecification()` returns, so a check
+     * that needs what it collects before going on walks with `getWalker()->visit()` instead.
+     *
+     * @template T of AttributeInterface
+     *
+     * @param class-string<T>|list<class-string<T>> $classes
+     * @param callable(T): void                     $visitor
+     */
+    protected function visit(Specification $specification, string|array $classes, callable $visitor): void
+    {
+        if ($this->walker instanceof Walker) {
+            $this->walker->deferredVisit($classes, $visitor);
+        } else {
+            $specification->getWalker()->visit($classes, $visitor);
+        }
+    }
+
+    /**
      * Compiles one `components` bucket, keyed the way `ComponentIndex` resolves a `$ref`.
      *
-     * A component with no key is dropped rather than given a positional one: it cannot be
+     * A component with no name is dropped rather than filed under its position: it cannot be
      * referenced, and an integer key turns the whole bucket into a JSON array where OpenAPI
-     * requires a map. A key claimed twice keeps the last. `validateNames()` reports both.
+     * requires a map. A name claimed twice keeps the last. `validateNames()` reports both.
      *
      * @param  list<AttributeInterface> $components
      * @return array<string,mixed>
@@ -1173,13 +1883,6 @@ class OpenApi31Compiler implements CompilerInterface
     }
 
     /**
-     * Compiles a map whose key is a *value* rather than a name — a status code, a media type.
-     * Those have a meaningful fallback; a missing name does not, so it goes to
-     * {@see compileKeyedMap()} instead.
-     *
-     * @return array<string,mixed>
-     */
-    /**
      * The schema's key, quoted, for a diagnostic — or nothing, for an inline one.
      */
     protected function schemaLabel(OA\Schema $schema): string
@@ -1190,7 +1893,57 @@ class OpenApi31Compiler implements CompilerInterface
     }
 
     /**
+     * Where the schema was declared, as a diagnostic's ending — or nothing, for one built in code.
+     *
+     * An inline schema has no name, so this is what tells the warnings of two such schemas apart.
+     * A schema without a location of its own takes its owner's, where `$owners` names one.
+     *
+     * @param \SplObjectStorage<OA\Schema, OA\Property|OA\Parameter>|null $owners
+     */
+    protected function schemaLocation(OA\Schema $schema, ?\SplObjectStorage $owners = null): string
+    {
+        $located = $schema->getReflector() instanceof \Reflector || !$owners instanceof \SplObjectStorage || !$owners->offsetExists($schema)
+            ? $schema
+            : $owners->offsetGet($schema);
+
+        return $this->nestedLocation($located);
+    }
+
+    /**
+     * Where an attribute is reported: its own location, or that of the nearest attribute holding it.
+     *
+     * Outside `validate()` an attribute without a location is reported without one.
+     */
+    protected function nestedLocation(AttributeInterface $attribute): string
+    {
+        if (!$attribute->getReflector() instanceof \Reflector && $this->validating instanceof Specification) {
+            $this->locatedHolders ??= new LocatedHolders($this->validating);
+            $attribute = $this->locatedHolders->locatedFor($attribute);
+        }
+
+        return $this->attributeLocation($attribute);
+    }
+
+    /**
+     * Where the attribute was declared, as a diagnostic's ending, or nothing for one built in code.
+     */
+    protected function attributeLocation(AttributeInterface $attribute): string
+    {
+        return $attribute->getReflector() instanceof \Reflector ? ' in ' . $attribute->getSourceLocation() : '';
+    }
+
+    /**
+     * The major and minor version, such as `3.1`, as messages name it.
+     */
+    protected function minorVersion(): string
+    {
+        return implode('.', array_slice(explode('.', $this->getVersion()), 0, 2));
+    }
+
+    /**
      * The reference a `$ref` holds, whether it is the string or a `Schema\Ref` around it.
+     *
+     * @deprecated since 7.1, removed in 8.0; use `RefInterface::getRefValue()`
      */
     protected function refString(string|OA\Schema\Ref|null $ref): ?string
     {
@@ -1198,6 +1951,11 @@ class OpenApi31Compiler implements CompilerInterface
     }
 
     /**
+     * Compiles a map whose key is a *value* rather than a name — a status code, a media type.
+     *
+     * Those have a meaningful fallback; a missing name does not, so it goes to
+     * {@see compileKeyedMap()} instead.
+     *
      * @param array<array-key, object> $items
      *
      * @return array<string, mixed>
@@ -1259,14 +2017,44 @@ class OpenApi31Compiler implements CompilerInterface
     }
 
     /**
-     * Remove null entries and apply x- extensions.
+     * Leaves out the properties this version cannot carry, which `validateUnsupportedProperties()`
+     * warns about.
+     *
+     * @param  array<string,mixed> $result
+     * @return array<string,mixed>
+     */
+    protected function omitUnsupported(array $result, OA\AbstractAttribute|Specification|null $attribute): array
+    {
+        foreach (static::UNSUPPORTED_PROPERTIES as $class => $properties) {
+            if ($attribute instanceof $class) {
+                foreach ($properties as $property => $hint) {
+                    unset($result[is_int($property) ? $hint : $property]);
+                }
+            }
+        }
+
+        foreach (static::UNSUPPORTED_VALUES as $class => $properties) {
+            if ($attribute instanceof $class) {
+                foreach ($properties as $property => $values) {
+                    if (in_array($result[$property] ?? null, $values, true)) {
+                        unset($result[$property]);
+                    }
+                }
+            }
+        }
+
+        return $result;
+    }
+
+    /**
+     * Remove null entries and the properties this version cannot carry, and apply x- extensions.
      *
      * @param  array<string,mixed> $result
      * @return array<string,mixed>
      */
     protected function filter(array $result, OA\AbstractAttribute|null $attribute = null): array
     {
-        $result = array_filter($result, fn ($value): bool => !in_array($value, [null, Undefined::UNDEFINED, []], true));
+        $result = array_filter($this->omitUnsupported($result, $attribute), fn ($value): bool => !in_array($value, [null, Undefined::UNDEFINED, []], true));
 
         if ($attribute?->x !== null) {
             foreach ($attribute->x as $key => $value) {

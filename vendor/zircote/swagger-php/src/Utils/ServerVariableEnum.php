@@ -17,7 +17,7 @@ use Psr\Log\LoggerInterface;
  * than in one pipeline: classic resolves enums in a processor, hybrid and spec in an augmenter,
  * and the bridge has to hand the spec model a `list<string>` before either runs.
  */
-final class ServerVariableEnum
+class ServerVariableEnum
 {
     /**
      * @param iterable<mixed> $enum
@@ -40,14 +40,8 @@ final class ServerVariableEnum
                 continue;
             }
 
-            if (is_int($value) || is_float($value)) {
+            if (is_string($value) || is_int($value) || is_float($value)) {
                 $values[] = (string) $value;
-
-                continue;
-            }
-
-            if (is_string($value)) {
-                $values[] = $value;
 
                 continue;
             }

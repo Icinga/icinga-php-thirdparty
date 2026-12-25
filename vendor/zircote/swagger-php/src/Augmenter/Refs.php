@@ -7,10 +7,13 @@
 namespace OpenApi\Augmenter;
 
 use OpenApi\Contracts\AttributeInterface;
+use OpenApi\Contracts\RefInterface;
 use OpenApi\Spec as OA;
 use OpenApi\Specification;
 use OpenApi\Specification\ComponentIndex;
+use OpenApi\Specification\ComponentKey;
 use OpenApi\Specification\ComponentName;
+use OpenApi\Specification\LocatedHolders;
 use OpenApi\Utils\JsonPointer;
 use OpenApi\Utils\PipeInterface;
 use Psr\Log\LoggerAwareInterface;
@@ -19,9 +22,11 @@ use Psr\Log\LoggerAwareTrait;
 /**
  * Resolves FQCN-based $ref values to JSON Reference paths.
  *
- * Builds a map of class names to their component paths and rewrites
- * any $ref that looks like a FQCN into the proper #/components/... path.
- * A ref that is neither a known class nor a pointer to an existing component is reported.
+ * A $ref that looks like a FQCN is looked up by its `ComponentKey`, in the bucket the ref points
+ * into, and rewritten into the proper #/components/... path. A `Schema\Ref` adds its qualifiers
+ * to the key. A ref that is neither a known class nor a pointer to an existing component is
+ * reported, and so is one whose key names more than one component, once per place it is written.
+ * A ref to another document, such as a URL or a file, is left as it is.
  *
  * @implements PipeInterface<Specification>
  */
@@ -31,33 +36,24 @@ class Refs implements PipeInterface, LoggerAwareInterface
 
     public function __invoke(mixed $payload): mixed
     {
-        foreach ($payload->schemas as $schema) {
-            if ($schema->getClassReflector() === null) {
-                continue;
-            }
+        $classSchemas = array_filter($payload->schemas, static fn (OA\Schema $schema): bool => $schema->getClassReflector() instanceof \ReflectionClass);
+        foreach ($classSchemas as $schema) {
             $this->mergeAllOf($schema);
         }
 
         $index = $payload->buildComponentIndex();
-        $refMap = $index->buildRefMap();
 
+        // keys first: a qualified Schema\Ref loses its qualifiers when collapsed into its string
+        $this->resolveFQCNRefs($payload, $index);
         $this->resolveRefRefs($payload);
-        $this->resolveFQCNRefs($payload, $refMap, $index);
 
         // deduplicate once every ref carries its final value: a FQCN and the component
         // pointer added by Augmenter\Inheritance name the same schema but differ as strings
-        foreach ($payload->schemas as $schema) {
-            if ($schema->getClassReflector() === null) {
-                continue;
-            }
+        foreach ($classSchemas as $schema) {
             $this->dedupAllOfRefs($schema);
         }
 
-        if ($refMap === []) {
-            return null;
-        }
-
-        $this->resolveDiscriminatorMappings($payload, $refMap);
+        $this->resolveDiscriminatorMappings($payload, $index);
         $this->resolveAllOfPropertyRefs($payload);
 
         return null;
@@ -70,52 +66,76 @@ class Refs implements PipeInterface, LoggerAwareInterface
 
     protected function resolveRefRefs(Specification $specification): void
     {
-        $specification->getWalker()->eachRef(function (AttributeInterface $attribute): void {
-            if (property_exists($attribute, 'ref') && $attribute->ref !== null && $attribute->ref instanceof OA\Schema\Ref) {
-                $attribute->ref = $attribute->ref->ref;
-            }
+        $specification->getWalker()->eachRef(function (RefInterface $attribute): void {
+            $attribute->setRef($attribute->getRefValue());
         });
     }
 
-    /**
-     * @param array<string,string> $refMap
-     */
-    protected function resolveFQCNRefs(Specification $specification, array $refMap, ComponentIndex $index): void
+    protected function resolveFQCNRefs(Specification $specification, ComponentIndex $index): void
     {
-        $unresolved = [];
-        $dangling = [];
+        /** @var list<array{AttributeInterface, string, string}> $reports the attribute the ref is written on, and the message before and after its location */
+        $reports = [];
 
-        $specification->getWalker()->eachRef(function (AttributeInterface $attribute) use ($refMap, $index, &$unresolved, &$dangling): void {
-            if (!property_exists($attribute, 'ref') || !is_string($attribute->ref)) {
+        $specification->getWalker()->eachRef(function (RefInterface $attribute, AttributeInterface $writtenOn) use ($index, &$reports): void {
+            $ref = $attribute->getRefValue();
+            if (!is_string($ref)) {
                 return;
             }
 
-            if (str_starts_with($attribute->ref, '#/')) {
-                if ($this->isDangling($attribute->ref, $index)) {
-                    $dangling[$attribute->ref] = true;
+            if (str_starts_with($ref, '#/')) {
+                if ($this->isDangling($ref, $index)) {
+                    $reports[] = [$writtenOn, "Reference \"{$ref}\" points to no component", ''];
                 }
-            } elseif (isset($refMap[$attribute->ref])) {
-                $attribute->ref = $refMap[$attribute->ref];
-            } else {
-                $unresolved[$attribute->ref] = true;
+
+                return;
             }
+
+            $key = $attribute->getRefKey();
+            if (!$key instanceof ComponentKey) {
+                return;
+            }
+
+            $bucket = $this->bucketFor($attribute);
+
+            $pointer = $this->pointerForKey($key, $bucket, $index);
+            if ($pointer !== null) {
+                $attribute->setRef($pointer);
+
+                return;
+            }
+
+            $matches = $index->findAllByKey($key, $bucket);
+            if (count($matches) > 1) {
+                $names = array_map(static fn (AttributeInterface $component): string => ComponentName::of($component) ?? '(unnamed)', $matches);
+                $reports[] = [$writtenOn, "Reference \"{$key}\" is ambiguous, it names several {$bucket} (" . implode(', ', $names) . ')', '; reference one by name'];
+
+                return;
+            }
+
+            $named = $this->pointerFor((string) $key, $index);
+            $reports[] = [$writtenOn, "Reference \"{$key}\" matches no component", $named !== null ? "; a component of that name exists, use \"{$named}\"" : ''];
         });
 
-        foreach (array_keys($unresolved) as $ref) {
-            $pointer = $this->pointerFor((string) $ref, $index);
-            $this->logger?->warning($pointer !== null
-                ? "Ref: unresolved reference '{$ref}' — a component of that name exists, use '{$pointer}'"
-                : "Ref: unresolved reference '{$ref}' — no matching component found");
+        if ($reports === []) {
+            return;
         }
 
-        foreach (array_keys($dangling) as $ref) {
-            $this->logger?->warning("Ref: dangling reference '{$ref}' — no such component");
+        $holders = new LocatedHolders($specification);
+        $messages = [];
+        foreach ($reports as [$writtenOn, $head, $tail]) {
+            $messages[$head . $holders->location($writtenOn) . $tail] = true;
+        }
+
+        foreach (array_keys($messages) as $message) {
+            $this->logger?->error($message);
         }
     }
 
     /**
-     * A pointer into a component bucket whose component does not exist. Pointers anywhere else are not checked,
-     * and neither are security schemes: the walker makes a pointer for each scheme a requirement names.
+     * A pointer into a component bucket whose component does not exist.
+     *
+     * Pointers anywhere else are not checked, and neither are security schemes: the walker makes a
+     * pointer for each scheme a requirement names.
      */
     protected function isDangling(string $ref, ComponentIndex $index): bool
     {
@@ -126,6 +146,38 @@ class Refs implements PipeInterface, LoggerAwareInterface
         }
 
         return !$index->find(JsonPointer::ref('components', $segments[2], JsonPointer::decode($segments[3]))) instanceof AttributeInterface;
+    }
+
+    /**
+     * The bucket a ref on this attribute points into.
+     *
+     * A media type shortcut's ref is its schema's.
+     */
+    protected function bucketFor(AttributeInterface $attribute): string
+    {
+        return match (true) {
+            $attribute instanceof OA\Response => 'responses',
+            $attribute instanceof OA\Parameter => 'parameters',
+            $attribute instanceof OA\RequestBody => 'requestBodies',
+            $attribute instanceof OA\Header => 'headers',
+            $attribute instanceof OA\Link => 'links',
+            $attribute instanceof OA\Example => 'examples',
+            $attribute instanceof OA\PathItem => 'pathItems',
+            $attribute instanceof OA\Callback => 'callbacks',
+            $attribute instanceof OA\Security\Scheme => 'securitySchemes',
+            default => 'schemas',
+        };
+    }
+
+    /**
+     * The pointer to the one named component a key names in a bucket, if there is one.
+     */
+    protected function pointerForKey(ComponentKey $key, string $bucket, ComponentIndex $index): ?string
+    {
+        $component = $index->findByKey($key, $bucket);
+        $name = $component instanceof AttributeInterface ? ComponentName::of($component) : null;
+
+        return $name !== null ? JsonPointer::ref('components', $bucket, $name) : null;
     }
 
     /**
@@ -143,25 +195,23 @@ class Refs implements PipeInterface, LoggerAwareInterface
         return null;
     }
 
-    /**
-     * @param array<string, string> $refMap
-     */
-    protected function resolveDiscriminatorMappings(Specification $specification, array $refMap): void
+    protected function resolveDiscriminatorMappings(Specification $specification, ComponentIndex $index): void
     {
-        foreach ($specification->schemas as $schema) {
+        $specification->getWalker()->eachSchema(function (OA\Schema $schema) use ($index): void {
             if (!$schema->discriminator instanceof OA\Discriminator || $schema->discriminator->mapping === null) {
-                continue;
+                return;
             }
 
             foreach ($schema->discriminator->mapping as $value => $type) {
                 if (str_starts_with($type, '#/')) {
                     continue;
                 }
-                if (isset($refMap[$type])) {
-                    $schema->discriminator->mapping[$value] = $refMap[$type];
+                $pointer = $this->pointerForKey(new ComponentKey($type), 'schemas', $index);
+                if ($pointer !== null) {
+                    $schema->discriminator->mapping[$value] = $pointer;
                 }
             }
-        }
+        });
     }
 
     /**
@@ -184,12 +234,8 @@ class Refs implements PipeInterface, LoggerAwareInterface
             }
         });
 
-        $specification->getWalker()->eachRef(function (AttributeInterface $attribute) use (&$candidates): void {
-            if (!property_exists($attribute, 'ref') || $attribute->ref === null) {
-                return;
-            }
-
-            preg_match('/#\/components\/schemas\/([^\/]+)\/(properties\/.+)/', (string) $attribute->ref, $matches);
+        $specification->getWalker()->eachRef(static function (RefInterface $attribute) use ($candidates): void {
+            preg_match('/#\/components\/schemas\/([^\/]+)\/(properties\/.+)/', (string) $attribute->getRefValue(), $matches);
 
             if (count($matches) !== 3) {
                 return;
@@ -201,18 +247,19 @@ class Refs implements PipeInterface, LoggerAwareInterface
             if (array_key_exists($name, $candidates)) {
                 $index = $candidates[$name];
                 // `$path` is copied through as captured — it is already-escaped tokens plus separators
-                $attribute->ref = JsonPointer::ref('components', 'schemas', $name, 'allOf', (string) $index) . '/' . $path;
+                $attribute->setRef(JsonPointer::ref('components', 'schemas', $name, 'allOf', (string) $index) . '/' . $path);
             }
         });
     }
 
     /**
-     * When allOf refs were added but the schema also has own properties, wrap them
-     * in a dedicated allOf entry so the final output is a pure allOf composition.
+     * Wraps a schema's own properties in an `allOf` entry of their own, where it has `allOf` refs.
+     *
+     * The output is then a pure `allOf` composition.
      */
     protected function mergeAllOf(OA\Schema $schema): void
     {
-        if ($schema->allOf === null || $schema->properties === null) {
+        if ($schema->allOf === null || !$schema->properties) {
             return;
         }
 
@@ -222,14 +269,13 @@ class Refs implements PipeInterface, LoggerAwareInterface
 
     protected function dedupAllOfRefs(OA\Schema $schema): void
     {
-        if ($schema->allOf === null || $schema->allOf === []) {
+        if (!$schema->allOf) {
             return;
         }
 
         $unique = [];
         foreach ($schema->allOf as $ii => $allOf) {
-            // resolveRefRefs() has collapsed every Schema\Ref into its string by now
-            $ref = $allOf->ref instanceof OA\Schema\Ref ? $allOf->ref->ref : $allOf->ref;
+            $ref = $allOf->getRefValue();
             if (is_string($ref)) {
                 if (isset($unique[$ref])) {
                     continue;
