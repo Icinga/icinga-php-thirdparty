@@ -11,6 +11,25 @@ use OpenApi\Spec as OA;
 /**
  * An OAuth2 security scheme with one or more flows.
  *
+ * Allows to shorten this:
+ *
+ * ```php
+ * #[OA\Security\Scheme(
+ *     component: 'oauth',
+ *     type: 'oauth2',
+ *     flows: [new OA\Flow\ClientCredentials(tokenUrl: 'https://example.com/oauth/token', scopes: [])],
+ * )]
+ * ```
+ *
+ * to this:
+ *
+ * ```php
+ * #[OA\Security\Scheme\OAuth2(
+ *     component: 'oauth',
+ *     flows: [new OA\Flow\ClientCredentials(tokenUrl: 'https://example.com/oauth/token', scopes: [])],
+ * )]
+ * ```
+ *
  * @see [Security Scheme Object](https://spec.openapis.org/oas/v3.1.1.html#security-scheme-object)
  */
 #[\Attribute(\Attribute::TARGET_CLASS | \Attribute::IS_REPEATABLE)]
@@ -29,6 +48,8 @@ class OAuth2 extends OA\Security\Scheme
         ?array $x = null,
         ?array $attachables = null,
         ?OA\Fan $fan = null,
+        ?bool $deprecated = null,
+        ?string $oauth2MetadataUrl = null,
     ) {
         parent::__construct(
             securityScheme: $securityScheme,
@@ -39,6 +60,8 @@ class OAuth2 extends OA\Security\Scheme
             x: $x,
             attachables: $attachables,
             fan: $fan,
+            deprecated: $deprecated,
+            oauth2MetadataUrl: $oauth2MetadataUrl,
         );
     }
 }

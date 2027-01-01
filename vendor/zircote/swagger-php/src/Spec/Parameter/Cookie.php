@@ -12,6 +12,18 @@ use OpenApi\Undefined;
 /**
  * A parameter passed via an HTTP cookie.
  *
+ * Allows to shorten this:
+ *
+ * ```php
+ * #[OA\Parameter(name: 'session', in: 'cookie', schema: new OA\Schema(type: 'string'))]
+ * ```
+ *
+ * to this:
+ *
+ * ```php
+ * #[OA\Parameter\Cookie(name: 'session', schema: new OA\Schema(type: 'string'))]
+ * ```
+ *
  * @see [Parameter Object](https://spec.openapis.org/oas/v3.1.1.html#parameter-object)
  */
 #[\Attribute(\Attribute::TARGET_CLASS | \Attribute::TARGET_METHOD | \Attribute::TARGET_PARAMETER | \Attribute::IS_REPEATABLE)]
@@ -39,6 +51,8 @@ class Cookie extends OA\Parameter
         ?array $x = null,
         ?array $attachables = null,
         ?OA\Fan $fan = null,
+        ?string $summary = null,
+        string|OA\ParameterStyle|null $style = null,
     ) {
         parent::__construct(
             parameter: $parameter,
@@ -48,6 +62,7 @@ class Cookie extends OA\Parameter
             required: $required,
             deprecated: $deprecated,
             ref: $ref,
+            style: $style,
             explode: $explode,
             schema: $schema,
             example: $example,
@@ -57,6 +72,7 @@ class Cookie extends OA\Parameter
             x: $x,
             attachables: $attachables,
             fan: $fan,
+            summary: $summary,
         );
     }
 }

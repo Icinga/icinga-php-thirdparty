@@ -17,6 +17,8 @@ use OpenApi\Utils\SecurityRequirement;
  * @see [OpenApi Object](https://spec.openapis.org/oas/v3.1.1.html#openapi-object)
  *
  * @Annotation
+ *
+ * @deprecated since 7.0, removed in 8.0 - use `OpenApi\Spec\OpenApi` instead
  */
 class OpenApi extends AbstractAnnotation
 {
@@ -264,7 +266,7 @@ class OpenApi extends AbstractAnnotation
      * @param array|AbstractAnnotation                                     $container
      * @param array<class-string<AbstractAnnotation>,string|array<string>> $mapping
      */
-    private static function resolveRef(string $ref, string $resolved, $container, array $mapping)
+    protected static function resolveRef(string $ref, string $resolved, $container, array $mapping)
     {
         if ($ref === $resolved) {
             return $container;
